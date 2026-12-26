@@ -1,0 +1,219 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { generateRelayNasIconPng, generateRelayNasIco } from './desktopIcon';
+import {
+  generateDesktopArchiveEntries,
+  generateDesktopBundleFiles,
+  getDesktopZipFilename,
+  isPrivateLanHttpUrl,
+  normalizeDesktopEngine,
+  normalizeDesktopPlatform,
+  normalizeDesktopServerUrl,
+} from './desktopTemplates';
+
+test('normalizeDesktopServerUrl accepts http/https URLs and blocks unsafe schemes or injection chars', () => {
+  assert.equal(
+    normalizeDesktopServerUrl('https://chat.homelab.local/', 'http://localhost:3000'),
+    'https://chat.homelab.local'
+  );
+  assert.equal(
+    normalizeDesktopServerUrl('http://192.168.1.50:30008/relay/', 'http://localhost:3000'),
+    'http://192.168.1.50:30008/relay'
+  );
+  assert.equal(
+    normalizeDesktopServerUrl('', 'http://localhost:3000'),
+    'http://localhost:3000'
+  );
+
+  assert.throws(() => normalizeDesktopServerUrl('javascript:alert(1)', 'http://localhost:3000'));
+  assert.throws(() => normalizeDesktopServerUrl('file:///etc/passwd', 'http://localhost:3000'));
+  assert.throws(() =>
+    normalizeDesktopServerUrl('https://user:pass@chat.homelab.local', 'http://localhost:3000')
+  );
+  assert.throws(() =>
+    normalizeDesktopServerUrl('https://chat.local";rm -rf /', 'http://localhost:3000')
+  );
+  assert.throws(() =>
+    normalizeDesktopServerUrl('http://192.168.1.50:30008&calc.exe', 'http://localhost:3000')
+  );
+});
+
+test('isPrivateLanHttpUrl enables LAN HTTP crypto only for private/local HTTP hosts', () => {
+  assert.equal(isPrivateLanHttpUrl('http://192.168.1.50:30008'), true);
+  assert.equal(isPrivateLanHttpUrl('http://10.0.0.15:3000'), true);
+  assert.equal(isPrivateLanHttpUrl('http://172.16.4.2:3000'), true);
+  assert.equal(isPrivateLanHttpUrl('http://100.88.12.5:3000'), true);
+  assert.equal(isPrivateLanHttpUrl('http://truenas.local:30008'), true);
+  assert.equal(isPrivateLanHttpUrl('http://localhost:3000'), true);
+
+  // Never true for HTTPS or public internet HTTP
+  assert.equal(isPrivateLanHttpUrl('https://192.168.1.50:30008'), false);
+  assert.equal(isPrivateLanHttpUrl('https://chat.example.com'), false);
+  assert.equal(isPrivateLanHttpUrl('http://example.com'), false);
+  assert.equal(isPrivateLanHttpUrl('http://8.8.8.8:3000'), false);
+});
+
+test('generateRelayNasIconPng and generateRelayNasIco emit valid binary PNG and ICO headers', () => {
+  const png = generateRelayNasIconPng(192);
+  assert.equal(png.subarray(0, 8).toString('hex'), '89504e470d0a1a0a');
+  assert.equal(png.readUInt32BE(16), 192);
+  assert.equal(png.readUInt32BE(20), 192);
+
+  const ico = generateRelayNasIco();
+  assert.equal(ico.readUInt16LE(0), 0); // reserved
+  assert.equal(ico.readUInt16LE(2), 1); // type = icon
+  assert.ok(ico.readUInt16LE(4) >= 2); // multi-resolution ICO frames
+  assert.ok(ico.length > 5000);
+});
+
+test('generateDesktopArchiveEntries builds pure Rust native GUI apps by default and supports ready-to-run launchers', () => {
+  assert.equal(normalizeDesktopEngine('rust'), 'rust');
+  assert.equal(normalizeDesktopEngine('unknown'), 'rust');
+  assert.equal(normalizeDesktopEngine('ready'), 'ready');
+  assert.equal(normalizeDesktopEngine('electron'), 'electron');
+  assert.equal(normalizeDesktopEngine('tauri'), 'tauri');
+
+  assert.equal(normalizeDesktopPlatform('windows'), 'windows');
+  assert.equal(normalizeDesktopPlatform('macos'), 'macos');
+  assert.equal(normalizeDesktopPlatform('linux'), 'linux');
+
+  // Pure Rust native GUI app (Windows) — zero Node.js, minimal RAM & CPU
+  assert.equal(getDesktopZipFilename('rust', 'windows'), 'RelayNAS-Rust-Windows.zip');
+  const rustWin = generateDesktopArchiveEntries('http://192.168.1.50:30008', 'rust', 'windows');
+  const cargo = rustWin.find((e) => e.path === 'Cargo.toml');
+  const buildRs = rustWin.find((e) => e.path === 'build.rs');
+  const mainRs = rustWin.find((e) => e.path === 'src/main.rs');
+  const rustPng = rustWin.find((e) => e.path === 'relaynas.png');
+  const rustIco = rustWin.find((e) => e.path === 'relaynas.ico');
+  const buildBat = rustWin.find((e) => e.path === 'Build-and-Run.bat');
+  const workflow = rustWin.find((e) => e.path === '.github/workflows/build-desktop.yml');
+  assert.ok(
+    cargo &&
+      typeof cargo.data === 'string' &&
+      cargo.data.includes('wry') &&
+      cargo.data.includes('tray-icon') &&
+      cargo.data.includes('device_query') &&
+      cargo.data.includes('windows-sys') &&
+      cargo.data.includes('Win32_Security') &&
+      cargo.data.includes('Win32_System_JobObjects') &&
+      cargo.data.includes('winresource') &&
+      cargo.data.includes('ureq') &&
+      cargo.data.includes('sha2') &&
+      cargo.data.includes('lto = true')
+  );
+  assert.ok(buildRs && typeof buildRs.data === 'string' && buildRs.data.includes('set_icon("relaynas.ico")'));
+  const serverCfg = rustWin.find((e) => e.path === 'server-config.json');
+  assert.ok(serverCfg && typeof serverCfg.data === 'string' && JSON.parse(serverCfg.data).closeToTray === false);
+  assert.ok(
+    mainRs &&
+      typeof mainRs.data === 'string' &&
+      mainRs.data.includes('WebViewBuilder::with_web_context') &&
+      mainRs.data.includes('WebContext::new(webview_data_dir())') &&
+      mainRs.data.includes('with_window_icon(load_app_icon())') &&
+      mainRs.data.includes('TrayIconBuilder') &&
+      mainRs.data.includes('DeviceState') &&
+      mainRs.data.includes('AtomicBool') &&
+      mainRs.data.includes('JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE') &&
+      mainRs.data.includes('JOB_OBJECT_LIMIT_BREAKAWAY_OK') &&
+      mainRs.data.includes('CREATE_BREAKAWAY_FROM_JOB') &&
+      mainRs.data.includes('attach_kill_on_close_job') &&
+      mainRs.data.includes('detach_working_dir_from_app') &&
+      mainRs.data.includes('tray_icon = None;') &&
+      mainRs.data.includes('webview = None;') &&
+      mainRs.data.includes('Event::LoopDestroyed') &&
+      mainRs.data.includes('std::process::exit(0)') &&
+      mainRs.data.includes('MenuEvent::set_event_handler(Option::<fn(MenuEvent)>::None)') &&
+      mainRs.data.includes('TrayIconEvent::set_event_handler(Option::<fn(TrayIconEvent)>::None)') &&
+      !mainRs.data.includes('set_event_handler(None)') &&
+      mainRs.data.includes('close_to_tray: false') &&
+      !mainRs.data.includes('default_true') &&
+      mainRs.data.includes('ptt_down') &&
+      mainRs.data.includes('tray_toggle_mute') &&
+      mainRs.data.includes('open_config_dir') &&
+      mainRs.data.includes('open_app_dir') &&
+      mainRs.data.includes('Open Config Location') &&
+      mainRs.data.includes('Open App Directory') &&
+      mainRs.data.includes('Check for Updates') &&
+      mainRs.data.includes('check_for_updates') &&
+      mainRs.data.includes('install_update') &&
+      mainRs.data.includes('/api/desktop/update-manifest') &&
+      mainRs.data.includes('Sha256::new()') &&
+      mainRs.data.includes('launch_swap_and_restart') &&
+      mainRs.data.includes('__RELAYNAS_RUST__') &&
+      mainRs.data.includes('windows_subsystem = "windows"') &&
+      mainRs.data.includes('window_x') &&
+      mainRs.data.includes('window_y') &&
+      mainRs.data.includes('window_width') &&
+      mainRs.data.includes('window_height') &&
+      mainRs.data.includes('window_maximized') &&
+      mainRs.data.includes('WindowEvent::Resized') &&
+      mainRs.data.includes('WindowEvent::Moved') &&
+      mainRs.data.includes('capture_window_bounds')
+  );
+  assert.ok(rustPng && Buffer.isBuffer(rustPng.data) && rustPng.data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a');
+  assert.ok(rustIco && Buffer.isBuffer(rustIco.data) && rustIco.data.readUInt16LE(2) === 1);
+  assert.ok(buildBat && typeof buildBat.data === 'string' && buildBat.data.includes('cargo build --release'));
+  assert.ok(buildBat.data.includes('\r\n'), 'Build-and-Run.bat must use Windows CRLF line endings');
+  assert.ok(buildBat.data.includes('pushd "%~dp0"'), 'Build-and-Run.bat must switch to script directory');
+  assert.ok(buildBat.data.includes('if not exist "Cargo.toml"'), 'Build-and-Run.bat must detect unextracted zip runs');
+  assert.ok(buildBat.data.includes('.cargo\\bin'), 'Build-and-Run.bat must check default rustup PATH');
+  assert.ok(!/if\s+[^(\r\n]*\(/i.test(buildBat.data), 'Build-and-Run.bat must not use parenthesized if-blocks that break on echo text');
+  assert.ok(workflow && typeof workflow.data === 'string' && workflow.data.includes('windows-latest'));
+
+  // Pure Rust native GUI app (macOS + Linux)
+  assert.equal(getDesktopZipFilename('rust', 'macos'), 'RelayNAS-Rust-macOS.zip');
+  assert.equal(getDesktopZipFilename('rust', 'linux'), 'RelayNAS-Rust-Linux.zip');
+  const rustMac = generateDesktopArchiveEntries('https://chat.homelab.local', 'rust', 'macos');
+  assert.ok(rustMac.some((e) => e.path === 'Build-and-Run.command' && e.executable === true));
+  const rustLinux = generateDesktopArchiveEntries('https://chat.homelab.local', 'rust', 'linux');
+  assert.ok(rustLinux.some((e) => e.path === 'build-and-run.sh' && e.executable === true));
+
+  // Instant Zero-Install GUI Launcher (Windows LAN HTTP)
+  assert.equal(getDesktopZipFilename('ready', 'windows'), 'RelayNAS-Windows-App.zip');
+  const winEntries = generateDesktopArchiveEntries('http://192.168.1.50:30008', 'ready', 'windows');
+  const hta = winEntries.find((e) => e.path === 'RelayNAS.hta');
+  const vbs = winEntries.find((e) => e.path === 'Start-RelayNAS.vbs');
+  const ico = winEntries.find((e) => e.path === 'relaynas.ico');
+  const cfg = winEntries.find((e) => e.path === 'server-config.json');
+  assert.ok(hta && typeof hta.data === 'string' && hta.data.includes('HTA:APPLICATION'));
+  assert.ok(vbs && typeof vbs.data === 'string' && vbs.data.includes('msedge.exe'));
+  assert.ok(ico && Buffer.isBuffer(ico.data) && ico.data.readUInt16LE(2) === 1);
+  assert.ok(cfg && typeof cfg.data === 'string');
+  assert.equal(JSON.parse(cfg.data).allowLanHttpCrypto, true);
+
+  // macOS ready-to-run .app bundle (HTTPS)
+  assert.equal(getDesktopZipFilename('ready', 'macos'), 'RelayNAS-macOS-App.zip');
+  const macEntries = generateDesktopArchiveEntries('https://chat.homelab.local', 'ready', 'macos');
+  const macBin = macEntries.find((e) => e.path === 'RelayNAS.app/Contents/MacOS/RelayNAS');
+  const macPlist = macEntries.find((e) => e.path === 'RelayNAS.app/Contents/Info.plist');
+  assert.ok(macBin && macBin.executable === true);
+  assert.ok(macPlist && typeof macPlist.data === 'string' && macPlist.data.includes('CFBundleExecutable'));
+
+  // Linux ready-to-run .desktop bundle
+  assert.equal(getDesktopZipFilename('ready', 'linux'), 'RelayNAS-Linux-App.zip');
+  const linuxEntries = generateDesktopArchiveEntries('https://chat.homelab.local', 'ready', 'linux');
+  const linuxDesktop = linuxEntries.find((e) => e.path === 'RelayNAS.desktop');
+  const linuxApp = linuxEntries.find((e) => e.path === 'RelayNAS-App.sh');
+  assert.ok(linuxDesktop && linuxDesktop.executable === true);
+  assert.ok(linuxApp && linuxApp.executable === true);
+});
+
+test('generateDesktopBundleFiles preserves hardened Electron and Tauri v2 source bundles', () => {
+  const electronFiles = generateDesktopBundleFiles('https://chat.homelab.local', 'electron');
+  const mainFile = electronFiles.find((f) => f.path === 'main.mjs');
+  const configFile = electronFiles.find((f) => f.path === 'server-config.json');
+  assert.ok(mainFile && configFile);
+  assert.ok(mainFile.content.includes('contextIsolation: true'));
+  assert.ok(mainFile.content.includes('nodeIntegration: false'));
+  assert.ok(mainFile.content.includes('sandbox: true'));
+  assert.ok(electronFiles.some((f) => f.path === 'icon.png' && f.isBinary));
+  assert.ok(electronFiles.some((f) => f.path === 'relaynas.ico' && f.isBinary));
+  assert.equal(JSON.parse(configFile.content).serverUrl, 'https://chat.homelab.local');
+
+  const tauriFiles = generateDesktopBundleFiles('https://chat.homelab.local', 'tauri');
+  const tauriConf = tauriFiles.find((f) => f.path === 'src-tauri/tauri.conf.json');
+  assert.ok(tauriConf);
+  assert.ok(tauriFiles.some((f) => f.path === 'src-tauri/icons/icon.png' && f.isBinary));
+  assert.ok(tauriFiles.some((f) => f.path === 'src-tauri/icons/icon.ico' && f.isBinary));
+  assert.equal(JSON.parse(tauriConf.content).app.windows[0].url, 'https://chat.homelab.local');
+});

@@ -1,0 +1,6 @@
+{
+  "name": "RelayNAS",
+  "description": "Lightweight self-hosted TrueNAS encrypted team chat with private DMs, custom icons and media reactions, client color schemes, compressed NAS attachment storage, and full admin console.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": []
+}

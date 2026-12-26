@@ -1,0 +1,148 @@
+name: Build & Release RelayNAS Desktop App
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+    paths:
+      - 'src/server/desktopTemplates.ts'
+      - 'src/server/desktopIcon.ts'
+      - 'scripts/export-desktop-src.ts'
+      - '.github/workflows/build-desktop.yml'
+
+concurrency:
+  group: desktop-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows
+            bin: desktop-dist/target/release/relaynas-desktop.exe
+            asset: RelayNAS-Windows-x64.exe
+          - os: macos-latest
+            platform: macos
+            bin: desktop-dist/target/release/relaynas-desktop
+            asset: RelayNAS-macOS
+          - os: ubuntu-latest
+            platform: linux
+            bin: desktop-dist/target/release/relaynas-desktop
+            asset: RelayNAS-Linux-x64
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install tsx for template export
+        run: npm install --no-save tsx
+
+      - name: Export Rust desktop source from server templates
+        run: npx tsx scripts/export-desktop-src.ts desktop-dist ${{ matrix.platform }} https://chat.yourdomain.com
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Linux WebKitGTK dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
+
+      - name: Build release binary
+        working-directory: desktop-dist
+        run: cargo build --release
+
+      - name: Stage release binary
+        shell: bash
+        run: |
+          mkdir -p staged-release
+          cp "${{ matrix.bin }}" "staged-release/${{ matrix.asset }}"
+
+      - name: Upload built binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: staged-release/${{ matrix.asset }}
+
+  publish-release:
+    needs: build-desktop
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built desktop binaries
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Extract desktop version and generate SHA-256 manifest
+        id: meta
+        run: |
+          VERSION=$(node -e "const fs = require('fs'); const txt = fs.readFileSync('src/server/desktopTemplates.ts', 'utf8'); const m = txt.match(/export const DESKTOP_SHELL_VERSION\s*=\s*'([^']+)'/); if (!m) process.exit(1); console.log(m[1]);")
+          export VERSION
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=desktop-v$VERSION" >> "$GITHUB_OUTPUT"
+
+          cd release-assets
+          sha256sum RelayNAS-Windows-x64.exe RelayNAS-macOS RelayNAS-Linux-x64 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+          node -e '
+            const fs = require("fs");
+            const crypto = require("crypto");
+            const version = process.env.VERSION;
+            const tag = "desktop-v" + version;
+            const files = ["RelayNAS-Windows-x64.exe", "RelayNAS-macOS", "RelayNAS-Linux-x64"];
+            const assets = {};
+            for (const name of files) {
+              const buf = fs.readFileSync(name);
+              const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+              const key = name.includes("Windows") ? "windows" : name.includes("macOS") ? "macos" : "linux";
+              assets[key] = { name, size: buf.length, sha256 };
+            }
+            fs.writeFileSync("desktop-manifest.json", JSON.stringify({
+              version,
+              tag,
+              builtAt: new Date().toISOString(),
+              commit: process.env.GITHUB_SHA || "",
+              assets
+            }, null, 2));
+          '
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" \
+              release-assets/RelayNAS-Windows-x64.exe \
+              release-assets/RelayNAS-macOS \
+              release-assets/RelayNAS-Linux-x64 \
+              release-assets/SHA256SUMS.txt \
+              release-assets/desktop-manifest.json \
+              --clobber
+          else
+            gh release create "$TAG" \
+              release-assets/RelayNAS-Windows-x64.exe \
+              release-assets/RelayNAS-macOS \
+              release-assets/RelayNAS-Linux-x64 \
+              release-assets/SHA256SUMS.txt \
+              release-assets/desktop-manifest.json \
+              --title "RelayNAS Desktop v$VERSION" \
+              --notes "Pre-built auto-updating RelayNAS Rust Desktop binaries (Windows, macOS, Linux) with SHA-256 checksums. Existing RelayNAS desktop installs will detect and apply this update automatically."
+          fi

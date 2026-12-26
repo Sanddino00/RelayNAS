@@ -1,0 +1,39 @@
+# RelayNAS — TrueNAS SCALE GitHub Container Registry YAML (Manual Update via TrueNAS Apps Screen)
+# Zero shell commands or manual ZIP downloads required, and no automatic background restarts!
+# 1. Paste into TrueNAS -> Apps -> Discover -> Install via YAML (name: relaynas) and click Save.
+# 2. Whenever you push an update to GitHub, open the TrueNAS Apps screen and click Update (or Edit -> Save)
+#    on RelayNAS to pull the newest image from GitHub Container Registry.
+# Persistent data stays untouched in /mnt/big/big/TruenasApps/ComDC/data across every update.
+
+services:
+  relaynas:
+    image: ghcr.io/sanddino00/relaynas:latest
+    pull_policy: always
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      NODE_ENV: "production"
+      PORT: "3000"
+      DATA_DIR: "/data"
+      DB_PATH: "/data/db/relaynas.sqlite"
+      ATTACHMENTS_DIR: "/data/attachments"
+      BANDWIDTH_LIMIT_KBPS: "0"
+      PER_CONNECTION_LIMIT_KBPS: "0"
+      MEMORY_LIMIT_MB: "512"
+      GLOBAL_AUTO_DELETE_MINUTES: ""
+      CLOUDFLARE_TUNNEL_URL: "https://chat.yourdomain.com"
+      GITHUB_REPO: "Sanddino00/RelayNAS"
+      AUTO_UPDATE_WATCHTOWER: "false"
+      ADMIN_PASSCODE: ""
+    volumes:
+      - "/mnt/big/big/TruenasApps/ComDC/data:/data"
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

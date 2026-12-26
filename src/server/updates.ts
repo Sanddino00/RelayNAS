@@ -1,0 +1,484 @@
+import type { DesktopPlatform } from './desktopTemplates';
+import { DESKTOP_SHELL_VERSION } from './desktopTemplates';
+
+export const DEFAULT_GITHUB_REPO = 'Sanddino00/RelayNAS';
+export const RELAYNAS_SERVER_VERSION = '2.4.0';
+
+const ALLOWED_GITHUB_DOWNLOAD_HOSTS = new Set([
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]);
+
+export interface GithubReleaseAsset {
+  name: string;
+  browser_download_url: string;
+  size: number;
+  content_type?: string;
+}
+
+export interface GithubReleaseRecord {
+  tag_name: string;
+  name?: string;
+  html_url: string;
+  published_at?: string;
+  draft?: boolean;
+  prerelease?: boolean;
+  assets?: GithubReleaseAsset[];
+}
+
+export interface DesktopUpdateManifest {
+  serverVersion: string;
+  desktopShellVersion: string;
+  githubRepo: string;
+  platform: DesktopPlatform;
+  currentVersion: string | null;
+  latestVersion: string;
+  updateAvailable: boolean;
+  hasPrebuiltBinary: boolean;
+  releaseTag: string | null;
+  releaseUrl: string;
+  downloadUrl: string | null;
+  directGithubUrl: string | null;
+  assetName: string | null;
+  fileSize: number | null;
+  sha256: string | null;
+  publishedAt: string | null;
+  checkedAt: number;
+  error?: string | null;
+}
+
+export interface ServerUpdateStatus {
+  serverVersion: string;
+  buildSha: string;
+  buildDate: string | null;
+  desktopShellVersion: string;
+  githubRepo: string;
+  ghcrImage: string;
+  autoUpdateWatchtower: boolean;
+  latestCommitSha: string | null;
+  latestCommitMessage: string | null;
+  latestCommitDate: string | null;
+  serverUpdateAvailable: boolean;
+  latestDesktopRelease: {
+    version: string;
+    tag: string;
+    releaseUrl: string;
+    publishedAt: string | null;
+    assets: Array<{ platform: DesktopPlatform; name: string; size: number; sha256: string | null }>;
+  } | null;
+  checkedAt: number;
+  error: string | null;
+}
+
+/**
+ * Validates and normalizes a GitHub repository reference into canonical "owner/repo" form.
+ * Accepts "owner/repo" or "https://github.com/owner/repo(.git)". Rejects anything else.
+ */
+export function normalizeGithubRepo(raw: unknown): string {
+  if (typeof raw !== 'string') {
+    throw new Error('GitHub repository must be in the format owner/repo.');
+  }
+  let cleaned = raw.trim();
+  if (!cleaned) {
+    return DEFAULT_GITHUB_REPO;
+  }
+  if (/^https?:\/\//i.test(cleaned)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(cleaned);
+    } catch {
+      throw new Error('Invalid GitHub repository URL.');
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (host !== 'github.com' && host !== 'www.github.com') {
+      throw new Error('Repository URL must point to github.com.');
+    }
+    cleaned = parsed.pathname.replace(/^\/+/, '').replace(/\/+$/, '');
+  }
+  cleaned = cleaned.replace(/\.git$/i, '').replace(/\/+$/, '');
+  const parts = cleaned.split('/').filter(Boolean);
+  if (parts.length !== 2) {
+    throw new Error('GitHub repository must be in the format owner/repo.');
+  }
+  const [owner, repo] = parts;
+  const segRegex = /^[A-Za-z0-9_.-]{1,100}$/;
+  if (!segRegex.test(owner) || !segRegex.test(repo) || owner === '.' || owner === '..' || repo === '.' || repo === '..') {
+    throw new Error('GitHub repository contains invalid characters.');
+  }
+  return `${owner}/${repo}`;
+}
+
+export function getGhcrImageForRepo(repo: string): string {
+  const normalized = normalizeGithubRepo(repo);
+  return `ghcr.io/${normalized.toLowerCase()}:latest`;
+}
+
+/**
+ * Strict SSRF guard for GitHub release binary downloads and redirects.
+ * Only permits HTTPS URLs hosted on official GitHub release domains.
+ */
+export function isAllowedGithubDownloadUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'https:') return false;
+    if (parsed.username || parsed.password) return false;
+    const host = parsed.hostname.toLowerCase();
+    return ALLOWED_GITHUB_DOWNLOAD_HOSTS.has(host);
+  } catch {
+    return false;
+  }
+}
+
+export function extractSemverFromTag(raw: string): string {
+  const cleaned = raw.trim().replace(/^desktop-/i, '').replace(/^v/i, '');
+  const match = cleaned.match(/^(\d+)\.(\d+)\.(\d+)/);
+  return match ? `${match[1]}.${match[2]}.${match[3]}` : cleaned;
+}
+
+/**
+ * Compares two semantic version strings (e.g., "2.4.0" vs "2.3.1").
+ * Returns 1 if a > b, -1 if a < b, 0 if equal.
+ */
+export function compareSemver(a: string, b: string): number {
+  const parseParts = (v: string): [number, number, number] => {
+    const cleaned = extractSemverFromTag(v);
+    const segs = cleaned.split('.').map((p) => Number.parseInt(p, 10));
+    return [
+      Number.isFinite(segs[0]) ? segs[0] : 0,
+      Number.isFinite(segs[1]) ? segs[1] : 0,
+      Number.isFinite(segs[2]) ? segs[2] : 0,
+    ];
+  };
+  const pa = parseParts(a);
+  const pb = parseParts(b);
+  for (let i = 0; i < 3; i += 1) {
+    if (pa[i] > pb[i]) return 1;
+    if (pa[i] < pb[i]) return -1;
+  }
+  return 0;
+}
+
+/**
+ * Parses standard sha256sum output ("<64-hex>  <filename>").
+ */
+export function parseSha256Sums(content: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  for (const line of content.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const match = trimmed.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (match) {
+      map[match[2].trim()] = match[1].toLowerCase();
+    }
+  }
+  return map;
+}
+
+export function selectReleaseAssetForPlatform(
+  assets: GithubReleaseAsset[],
+  platform: DesktopPlatform
+): GithubReleaseAsset | null {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+  const preferredNames: Record<DesktopPlatform, string[]> = {
+    windows: ['RelayNAS-Windows-x64.exe', 'RelayNAS.exe', 'relaynas-desktop.exe'],
+    macos: ['RelayNAS-macOS', 'RelayNAS-macOS-arm64', 'RelayNAS-macOS-x64'],
+    linux: ['RelayNAS-Linux-x64', 'RelayNAS-Linux'],
+  };
+  for (const preferred of preferredNames[platform]) {
+    const exact = assets.find((a) => a.name.toLowerCase() === preferred.toLowerCase());
+    if (exact) return exact;
+  }
+  const fallbackMatch = assets.find((a) => {
+    const lower = a.name.toLowerCase();
+    if (lower.endsWith('.txt') || lower.endsWith('.json') || lower.endsWith('.sha256')) return false;
+    if (platform === 'windows') return lower.endsWith('.exe') || lower.includes('windows');
+    if (platform === 'macos') return lower.includes('macos') || lower.includes('darwin');
+    return lower.includes('linux');
+  });
+  return fallbackMatch || null;
+}
+
+interface CachedReleaseState {
+  repo: string;
+  fetchedAt: number;
+  release: GithubReleaseRecord | null;
+  shaMap: Record<string, string>;
+  latestCommitSha: string | null;
+  latestCommitMessage: string | null;
+  latestCommitDate: string | null;
+  error: string | null;
+}
+
+const RELEASE_CACHE_TTL_MS = 5 * 60 * 1000;
+let releaseCache: CachedReleaseState | null = null;
+
+function buildGithubHeaders(): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': `RelayNAS-Server/${RELAYNAS_SERVER_VERSION}`,
+    'X-GitHub-Api-Version': '2022-11-28',
+  };
+  const envToken = process.env.GITHUB_TOKEN?.trim();
+  if (envToken) {
+    headers.Authorization = `Bearer ${envToken}`;
+  }
+  return headers;
+}
+
+async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 8000): Promise<{ ok: boolean; status: number; data: T | null }> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: buildGithubHeaders(),
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { ok: false, status: res.status, data: null };
+    }
+    const data = (await res.json()) as T;
+    return { ok: true, status: res.status, data };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchTextWithTimeout(url: string, timeoutMs = 8000): Promise<string | null> {
+  if (!isAllowedGithubDownloadUrl(url)) return null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      headers: buildGithubHeaders(),
+      signal: controller.signal,
+      redirect: 'follow',
+    });
+    if (!res.ok || !isAllowedGithubDownloadUrl(res.url || url)) {
+      return null;
+    }
+    return await res.text();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function getCachedGithubRepoState(
+  rawRepo: string,
+  forceRefresh = false
+): Promise<CachedReleaseState> {
+  const repo = normalizeGithubRepo(rawRepo);
+  const now = Date.now();
+  if (
+    !forceRefresh &&
+    releaseCache &&
+    releaseCache.repo === repo &&
+    now - releaseCache.fetchedAt < RELEASE_CACHE_TTL_MS
+  ) {
+    return releaseCache;
+  }
+
+  let release: GithubReleaseRecord | null = null;
+  let shaMap: Record<string, string> = {};
+  let latestCommitSha: string | null = null;
+  let latestCommitMessage: string | null = null;
+  let latestCommitDate: string | null = null;
+  let error: string | null = null;
+
+  try {
+    const [releasesRes, commitRes] = await Promise.all([
+      fetchJsonWithTimeout<GithubReleaseRecord[]>(
+        `https://api.github.com/repos/${repo}/releases?per_page=10`
+      ),
+      fetchJsonWithTimeout<{
+        sha?: string;
+        commit?: { message?: string; committer?: { date?: string } };
+      }>(`https://api.github.com/repos/${repo}/commits/main`).catch(() => ({
+        ok: false,
+        status: 0,
+        data: null,
+      })),
+    ]);
+
+    if (releasesRes.ok && Array.isArray(releasesRes.data)) {
+      const published = releasesRes.data.filter((r) => !r.draft);
+      release =
+        published.find((r) => /^desktop-v/i.test(r.tag_name) && (r.assets?.length || 0) > 0) ||
+        published.find((r) => (r.assets?.length || 0) > 0) ||
+        published[0] ||
+        null;
+
+      if (release?.assets) {
+        const manifestAsset = release.assets.find((a) => a.name === 'desktop-manifest.json');
+        const sumsAsset = release.assets.find((a) => a.name === 'SHA256SUMS.txt');
+
+        if (manifestAsset && isAllowedGithubDownloadUrl(manifestAsset.browser_download_url)) {
+          const text = await fetchTextWithTimeout(manifestAsset.browser_download_url);
+          if (text) {
+            try {
+              const parsed = JSON.parse(text) as {
+                assets?: Record<string, { name?: string; sha256?: string }>;
+              };
+              if (parsed.assets) {
+                for (const item of Object.values(parsed.assets)) {
+                  if (item?.name && item?.sha256 && /^[a-fA-F0-9]{64}$/.test(item.sha256)) {
+                    shaMap[item.name] = item.sha256.toLowerCase();
+                  }
+                }
+              }
+            } catch {
+              // fall back to SHA256SUMS.txt
+            }
+          }
+        }
+        if (
+          Object.keys(shaMap).length === 0 &&
+          sumsAsset &&
+          isAllowedGithubDownloadUrl(sumsAsset.browser_download_url)
+        ) {
+          const sumsText = await fetchTextWithTimeout(sumsAsset.browser_download_url);
+          if (sumsText) {
+            shaMap = parseSha256Sums(sumsText);
+          }
+        }
+      }
+    } else if (releasesRes.status === 404) {
+      error = null; // Repository exists without releases yet or hasn't been pushed yet
+    } else if (releasesRes.status === 403) {
+      error = 'GitHub API rate limit reached. Try again in a few minutes.';
+    } else {
+      error = `Unable to reach GitHub Releases (HTTP ${releasesRes.status}).`;
+    }
+
+    if (commitRes.ok && commitRes.data?.sha) {
+      latestCommitSha = commitRes.data.sha;
+      latestCommitMessage = (commitRes.data.commit?.message || '').split('\n')[0].slice(0, 140) || null;
+      latestCommitDate = commitRes.data.commit?.committer?.date || null;
+    }
+  } catch (err) {
+    error = err instanceof Error ? err.message : 'Unable to check GitHub for updates.';
+  }
+
+  releaseCache = {
+    repo,
+    fetchedAt: now,
+    release,
+    shaMap,
+    latestCommitSha,
+    latestCommitMessage,
+    latestCommitDate,
+    error,
+  };
+  return releaseCache;
+}
+
+export function clearUpdateCache(): void {
+  releaseCache = null;
+}
+
+export async function buildDesktopUpdateManifest(
+  rawRepo: string,
+  platform: DesktopPlatform,
+  currentVersion: string | null,
+  forceRefresh = false
+): Promise<DesktopUpdateManifest> {
+  const repo = normalizeGithubRepo(rawRepo);
+  const state = await getCachedGithubRepoState(repo, forceRefresh);
+  const release = state.release;
+  const asset = release?.assets ? selectReleaseAssetForPlatform(release.assets, platform) : null;
+  const hasDirectBinary = Boolean(asset && isAllowedGithubDownloadUrl(asset.browser_download_url));
+  const releaseVersion = release ? extractSemverFromTag(release.tag_name) : DESKTOP_SHELL_VERSION;
+  const latestVersion =
+    compareSemver(releaseVersion, DESKTOP_SHELL_VERSION) >= 0
+      ? releaseVersion
+      : DESKTOP_SHELL_VERSION;
+
+  const updateAvailable = Boolean(
+    currentVersion &&
+      hasDirectBinary &&
+      compareSemver(releaseVersion, currentVersion) > 0
+  );
+
+  return {
+    serverVersion: RELAYNAS_SERVER_VERSION,
+    desktopShellVersion: DESKTOP_SHELL_VERSION,
+    githubRepo: repo,
+    platform,
+    currentVersion,
+    latestVersion,
+    updateAvailable,
+    hasPrebuiltBinary: hasDirectBinary,
+    releaseTag: release?.tag_name || null,
+    releaseUrl: release?.html_url || `https://github.com/${repo}/releases`,
+    downloadUrl: hasDirectBinary ? `/api/desktop/download-release?platform=${platform}` : null,
+    directGithubUrl: hasDirectBinary && asset ? asset.browser_download_url : null,
+    assetName: asset?.name || null,
+    fileSize: asset?.size || null,
+    sha256: asset ? state.shaMap[asset.name] || null : null,
+    publishedAt: release?.published_at || null,
+    checkedAt: state.fetchedAt,
+    error: state.error,
+  };
+}
+
+export async function buildServerUpdateStatus(
+  rawRepo: string,
+  autoUpdateWatchtower: boolean,
+  forceRefresh = false
+): Promise<ServerUpdateStatus> {
+  const repo = normalizeGithubRepo(rawRepo);
+  const state = await getCachedGithubRepoState(repo, forceRefresh);
+  const buildSha = (process.env.RELAYNAS_BUILD_SHA || 'local').trim();
+  const buildDate = process.env.RELAYNAS_BUILD_DATE?.trim() || null;
+
+  const serverUpdateAvailable = Boolean(
+    state.latestCommitSha &&
+      buildSha &&
+      buildSha !== 'local' &&
+      !state.latestCommitSha.toLowerCase().startsWith(buildSha.toLowerCase()) &&
+      !buildSha.toLowerCase().startsWith(state.latestCommitSha.toLowerCase())
+  );
+
+  const releaseAssets: Array<{ platform: DesktopPlatform; name: string; size: number; sha256: string | null }> = [];
+  if (state.release?.assets) {
+    for (const p of ['windows', 'macos', 'linux'] as const) {
+      const a = selectReleaseAssetForPlatform(state.release.assets, p);
+      if (a) {
+        releaseAssets.push({
+          platform: p,
+          name: a.name,
+          size: a.size,
+          sha256: state.shaMap[a.name] || null,
+        });
+      }
+    }
+  }
+
+  return {
+    serverVersion: RELAYNAS_SERVER_VERSION,
+    buildSha,
+    buildDate,
+    desktopShellVersion: DESKTOP_SHELL_VERSION,
+    githubRepo: repo,
+    ghcrImage: getGhcrImageForRepo(repo),
+    autoUpdateWatchtower,
+    latestCommitSha: state.latestCommitSha,
+    latestCommitMessage: state.latestCommitMessage,
+    latestCommitDate: state.latestCommitDate,
+    serverUpdateAvailable,
+    latestDesktopRelease: state.release
+      ? {
+          version: extractSemverFromTag(state.release.tag_name),
+          tag: state.release.tag_name,
+          releaseUrl: state.release.html_url,
+          publishedAt: state.release.published_at || null,
+          assets: releaseAssets,
+        }
+      : null,
+    checkedAt: state.fetchedAt,
+    error: state.error,
+  };
+}

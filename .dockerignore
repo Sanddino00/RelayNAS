@@ -1,0 +1,24 @@
+# RelayNAS Docker Build Ignore
+# Keeps all runtime databases, compressed NAS attachments, and secrets strictly
+# outside the Docker build context and container image so updates never lose data.
+node_modules
+dist
+.git
+.github
+.playwright-cli
+.aistudio
+data
+data/**
+attachments
+attachments/**
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+!.env.example
+*.zip
+*.log
