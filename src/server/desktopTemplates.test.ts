@@ -148,7 +148,14 @@ test('generateDesktopArchiveEntries builds pure Rust native GUI apps by default 
       mainRs.data.includes('window_maximized') &&
       mainRs.data.includes('WindowEvent::Resized') &&
       mainRs.data.includes('WindowEvent::Moved') &&
-      mainRs.data.includes('capture_window_bounds')
+      mainRs.data.includes('capture_window_bounds') &&
+      !mainRs.data.includes('\r') &&
+      mainRs.data.includes('.join("\\r\\n")') &&
+      mainRs.data.includes('r#"tasklist /FI "PID eq %RELAYNAS_PID%" 2>NUL | find /I "%RELAYNAS_PID%" >NUL"#') &&
+      mainRs.data.includes('.arg("/C")') &&
+      mainRs.data.includes('.arg(&script_path)') &&
+      mainRs.data.includes('webview_builder.build_gtk(vbox)?') &&
+      mainRs.data.includes('webview_builder.build(&window)?')
   );
   assert.ok(rustPng && Buffer.isBuffer(rustPng.data) && rustPng.data.subarray(0, 8).toString('hex') === '89504e470d0a1a0a');
   assert.ok(rustIco && Buffer.isBuffer(rustIco.data) && rustIco.data.readUInt16LE(2) === 1);

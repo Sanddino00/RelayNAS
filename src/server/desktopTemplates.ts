@@ -2005,33 +2005,34 @@ fn launch_swap_and_restart(staged_path: &PathBuf) -> Result<(), String> {
     let pid = std::process::id();
     let script_path = std::env::temp_dir().join(format!("relaynas-update-{pid}.cmd"));
     let script = [
-        "@echo off",
-        "setlocal",
-        "set /a tries=0",
-        ":waitloop",
-        "set /a tries+=1",
-        "if %tries% GTR 30 goto do_swap",
-        "tasklist /FI \"PID eq %RELAYNAS_PID%\" 2>NUL | find /I \"%RELAYNAS_PID%\" >NUL",
-        "if not errorlevel 1 (",
-        "  ping -n 2 127.0.0.1 >NUL",
-        "  goto waitloop",
-        ")",
-        ":do_swap",
-        "move /Y \"%RELAYNAS_NEW_EXE%\" \"%RELAYNAS_OLD_EXE%\" >NUL",
-        "if errorlevel 1 (",
-        "  ping -n 2 127.0.0.1 >NUL",
-        "  move /Y \"%RELAYNAS_NEW_EXE%\" \"%RELAYNAS_OLD_EXE%\" >NUL",
-        ")",
-        "start \"\" /D \"%TEMP%\" \"%RELAYNAS_OLD_EXE%\"",
-        "del \"%~f0\" >NUL 2>&1",
-        "",
+        r#"@echo off"#,
+        r#"setlocal"#,
+        r#"set /a tries=0"#,
+        r#":waitloop"#,
+        r#"set /a tries+=1"#,
+        r#"if %tries% GTR 30 goto do_swap"#,
+        r#"tasklist /FI "PID eq %RELAYNAS_PID%" 2>NUL | find /I "%RELAYNAS_PID%" >NUL"#,
+        r#"if not errorlevel 1 ("#,
+        r#"  ping -n 2 127.0.0.1 >NUL"#,
+        r#"  goto waitloop"#,
+        r#")"#,
+        r#":do_swap"#,
+        r#"move /Y "%RELAYNAS_NEW_EXE%" "%RELAYNAS_OLD_EXE%" >NUL"#,
+        r#"if errorlevel 1 ("#,
+        r#"  ping -n 2 127.0.0.1 >NUL"#,
+        r#"  move /Y "%RELAYNAS_NEW_EXE%" "%RELAYNAS_OLD_EXE%" >NUL"#,
+        r#")"#,
+        r#"start "" /D "%TEMP%" "%RELAYNAS_OLD_EXE%""#,
+        r#"del "%~f0" >NUL 2>&1"#,
+        r#""#,
     ]
-    .join("\r\n");
+    .join("\\r\\n");
 
     fs::write(&script_path, script).map_err(|e| format!("Unable to write updater helper: {e}"))?;
 
     std::process::Command::new("cmd")
-        .args(["/C", &script_path.to_string_lossy()])
+        .arg("/C")
+        .arg(&script_path)
         .env("RELAYNAS_PID", pid.to_string())
         .env("RELAYNAS_OLD_EXE", current_exe.as_os_str())
         .env("RELAYNAS_NEW_EXE", staged_path.as_os_str())
@@ -2406,69 +2407,78 @@ fn main() -> wry::Result<()> {
     // Persistent WebView profile directory ensures login sessions & preferences survive app restarts
     let mut web_context = WebContext::new(webview_data_dir());
 
-    let mut webview = Some(
-        WebViewBuilder::with_web_context(&mut web_context)
-            .with_url(&config.server_url)
-            .with_background_color((11, 15, 23, 255))
-            .with_initialization_script(&init_script)
-            .with_navigation_handler(move |uri: String| {
-                if uri.starts_with("about:") || uri.starts_with("data:") {
+    let webview_builder = WebViewBuilder::with_web_context(&mut web_context)
+        .with_url(&config.server_url)
+        .with_background_color((11, 15, 23, 255))
+        .with_initialization_script(&init_script)
+        .with_navigation_handler(move |uri: String| {
+            if uri.starts_with("about:") || uri.starts_with("data:") {
+                return true;
+            }
+            if let Some(parsed) = is_valid_http_url(&uri) {
+                if parsed.origin().ascii_serialization() == allowed_origin {
                     return true;
                 }
-                if let Some(parsed) = is_valid_http_url(&uri) {
-                    if parsed.origin().ascii_serialization() == allowed_origin {
-                        return true;
-                    }
-                    let _ = open::that_detached(uri);
+                let _ = open::that_detached(uri);
+            }
+            false
+        })
+        .with_new_window_req_handler(|uri: String| {
+            if is_valid_http_url(&uri).is_some() {
+                let _ = open::that_detached(uri);
+            }
+            false
+        })
+        .with_ipc_handler(move |req| {
+            let body = req.body();
+            if body == "open_settings" {
+                let _ = ipc_proxy.send_event(UserEvent::OpenSettings);
+            } else if body == "back_to_app" {
+                let _ = ipc_proxy.send_event(UserEvent::BackToApp);
+            } else if body == "open_config_dir" {
+                let _ = ipc_proxy.send_event(UserEvent::OpenConfigDir);
+            } else if body == "open_app_dir" {
+                let _ = ipc_proxy.send_event(UserEvent::OpenAppDir);
+            } else if body == "check_for_updates" {
+                let _ = ipc_proxy.send_event(UserEvent::CheckForUpdates(true));
+            } else if body == "install_update" {
+                let _ = ipc_proxy.send_event(UserEvent::InstallUpdate);
+            } else if let Some(raw_tray) = body.strip_prefix("set_close_to_tray:") {
+                let enabled = raw_tray.trim() == "true";
+                let _ = ipc_proxy.send_event(UserEvent::SetCloseToTray(enabled));
+            } else if let Some(raw_url) = body.strip_prefix("set_url:") {
+                if let Some(parsed) = is_valid_http_url(raw_url) {
+                    let clean = parsed.as_str().trim_end_matches('/').to_string();
+                    let _ = ipc_proxy.send_event(UserEvent::Navigate(clean));
                 }
-                false
-            })
-            .with_new_window_req_handler(|uri: String| {
-                if is_valid_http_url(&uri).is_some() {
-                    let _ = open::that_detached(uri);
-                }
-                false
-            })
-            .with_ipc_handler(move |req| {
-                let body = req.body();
-                if body == "open_settings" {
-                    let _ = ipc_proxy.send_event(UserEvent::OpenSettings);
-                } else if body == "back_to_app" {
-                    let _ = ipc_proxy.send_event(UserEvent::BackToApp);
-                } else if body == "open_config_dir" {
-                    let _ = ipc_proxy.send_event(UserEvent::OpenConfigDir);
-                } else if body == "open_app_dir" {
-                    let _ = ipc_proxy.send_event(UserEvent::OpenAppDir);
-                } else if body == "check_for_updates" {
-                    let _ = ipc_proxy.send_event(UserEvent::CheckForUpdates(true));
-                } else if body == "install_update" {
-                    let _ = ipc_proxy.send_event(UserEvent::InstallUpdate);
-                } else if let Some(raw_tray) = body.strip_prefix("set_close_to_tray:") {
-                    let enabled = raw_tray.trim() == "true";
-                    let _ = ipc_proxy.send_event(UserEvent::SetCloseToTray(enabled));
-                } else if let Some(raw_url) = body.strip_prefix("set_url:") {
-                    if let Some(parsed) = is_valid_http_url(raw_url) {
-                        let clean = parsed.as_str().trim_end_matches('/').to_string();
-                        let _ = ipc_proxy.send_event(UserEvent::Navigate(clean));
-                    }
-                } else if let Some(raw_ptt) = body.strip_prefix("ptt_config:") {
-                    if let Ok(parsed) = serde_json::from_str::<PttConfig>(raw_ptt) {
-                        if let Ok(mut guard) = ipc_ptt.lock() {
-                            *guard = parsed;
-                        }
-                    }
-                } else if let Some(raw_voice) = body.strip_prefix("voice_state:") {
-                    if let Ok(parsed) = serde_json::from_str::<VoiceStatePayload>(raw_voice) {
-                        let _ = ipc_proxy.send_event(UserEvent::VoiceState(parsed));
-                    }
-                } else if let Some(raw_unread) = body.strip_prefix("unread_count:") {
-                    if let Ok(count) = raw_unread.trim().parse::<u32>() {
-                        let _ = ipc_proxy.send_event(UserEvent::UnreadCount(count));
+            } else if let Some(raw_ptt) = body.strip_prefix("ptt_config:") {
+                if let Ok(parsed) = serde_json::from_str::<PttConfig>(raw_ptt) {
+                    if let Ok(mut guard) = ipc_ptt.lock() {
+                        *guard = parsed;
                     }
                 }
-            })
-            .build(&window)?,
-    );
+            } else if let Some(raw_voice) = body.strip_prefix("voice_state:") {
+                if let Ok(parsed) = serde_json::from_str::<VoiceStatePayload>(raw_voice) {
+                    let _ = ipc_proxy.send_event(UserEvent::VoiceState(parsed));
+                }
+            } else if let Some(raw_unread) = body.strip_prefix("unread_count:") {
+                if let Ok(count) = raw_unread.trim().parse::<u32>() {
+                    let _ = ipc_proxy.send_event(UserEvent::UnreadCount(count));
+                }
+            }
+        });
+
+    #[cfg(target_os = "linux")]
+    let mut webview = Some({
+        use tao::platform::unix::WindowExtUnix;
+        use wry::WebViewBuilderExtUnix;
+        let vbox = window
+            .default_vbox()
+            .expect("Failed to locate GTK default container for RelayNAS webview");
+        webview_builder.build_gtk(vbox)?
+    });
+    #[cfg(not(target_os = "linux"))]
+    let mut webview = Some(webview_builder.build(&window)?);
 
     let update_in_progress = Arc::new(AtomicBool::new(false));
     let last_update_manifest: Arc<Mutex<Option<UpdateManifestResponse>>> = Arc::new(Mutex::new(None));
