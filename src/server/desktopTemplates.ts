@@ -1,6 +1,6 @@
 import { generateRelayNasIco, generateRelayNasIconPng, RELAYNAS_ICON_SVG } from './desktopIcon';
 
-export const DESKTOP_SHELL_VERSION = '2.4.0';
+export const DESKTOP_SHELL_VERSION = '2.5.0';
 
 export type DesktopEngine = 'rust' | 'ready' | 'electron' | 'tauri';
 export type DesktopPlatform = 'windows' | 'macos' | 'linux';
@@ -1521,9 +1521,10 @@ fn load_tray_icon() -> Option<TrayIconImage> {
     TrayIconImage::from_rgba(img.into_raw(), width, height).ok()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct AppConfig {
+    #[serde(default)]
     server_url: String,
     #[serde(default)]
     server_origin: String,
@@ -1704,7 +1705,11 @@ fn map_web_code_to_keycode(code: &str) -> Option<Keycode> {
 }
 
 fn is_valid_http_url(raw: &str) -> Option<Url> {
-    let parsed = Url::parse(raw.trim()).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let parsed = Url::parse(trimmed).ok()?;
     if (parsed.scheme() == "http" || parsed.scheme() == "https")
         && parsed.username().is_empty()
         && parsed.password().is_none()
@@ -1714,6 +1719,73 @@ fn is_valid_http_url(raw: &str) -> Option<Url> {
     } else {
         None
     }
+}
+
+fn is_private_lan_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
+    if h == "localhost" || h == "127.0.0.1" || h == "::1" {
+        return true;
+    }
+    if h.ends_with(".local") || h.ends_with(".lan") || h.ends_with(".home.arpa") || !h.contains('.') {
+        return true;
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() == 4 {
+        if let (Ok(a), Ok(b), Ok(_), Ok(_)) = (
+            parts[0].parse::<u8>(),
+            parts[1].parse::<u8>(),
+            parts[2].parse::<u8>(),
+            parts[3].parse::<u8>(),
+        ) {
+            if a == 10
+                || (a == 192 && b == 168)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 100 && (64..=127).contains(&b))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_placeholder_or_empty_url(raw: &str) -> bool {
+    let Some(parsed) = is_valid_http_url(raw) else {
+        return true;
+    };
+    let Some(host) = parsed.host_str() else {
+        return true;
+    };
+    let h = host.to_ascii_lowercase();
+    h == "yourdomain.com"
+        || h.ends_with(".yourdomain.com")
+        || h == "example.com"
+        || h.ends_with(".example.com")
+}
+
+fn normalize_user_server_input(raw: &str) -> Option<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return None;
+    }
+    let candidate = if trimmed.contains("://") {
+        trimmed.to_string()
+    } else {
+        let host_part = trimmed
+            .split('/')
+            .next()
+            .unwrap_or(trimmed)
+            .split(':')
+            .next()
+            .unwrap_or(trimmed);
+        let scheme = if is_private_lan_host(host_part) { "http" } else { "https" };
+        format!("{scheme}://{trimmed}")
+    };
+    let parsed = is_valid_http_url(&candidate)?;
+    if is_placeholder_or_empty_url(parsed.as_str()) {
+        return None;
+    }
+    Some(parsed)
 }
 
 fn user_config_path() -> Option<PathBuf> {
@@ -1748,17 +1820,41 @@ fn load_config() -> AppConfig {
         });
 
     if let Some(path) = user_config_path() {
-        if let Ok(raw) = fs::read_to_string(path) {
-            if let Ok(override_cfg) = serde_json::from_str::<AppConfig>(&raw) {
-                if is_valid_http_url(&override_cfg.server_url).is_some() {
-                    cfg = override_cfg;
+        if path.exists() {
+            match fs::read_to_string(&path) {
+                Ok(raw) => match serde_json::from_str::<AppConfig>(&raw) {
+                    Ok(mut override_cfg) => {
+                        if override_cfg.app_name.trim().is_empty() {
+                            override_cfg.app_name = default_app_name();
+                        }
+                        if is_placeholder_or_empty_url(&override_cfg.server_url) {
+                            override_cfg.server_url.clear();
+                            override_cfg.server_origin.clear();
+                        }
+                        cfg = override_cfg;
+                    }
+                    Err(_) => {
+                        // Config file exists on disk but is empty/corrupt — prompt for server URL
+                        cfg.server_url.clear();
+                        cfg.server_origin.clear();
+                    }
+                },
+                Err(_) => {
+                    cfg.server_url.clear();
+                    cfg.server_origin.clear();
                 }
             }
         }
     }
 
-    if let Some(parsed) = is_valid_http_url(&cfg.server_url) {
+    if is_placeholder_or_empty_url(&cfg.server_url) {
+        cfg.server_url.clear();
+        cfg.server_origin.clear();
+    } else if let Some(parsed) = is_valid_http_url(&cfg.server_url) {
+        cfg.server_url = parsed.as_str().trim_end_matches('/').to_string();
         cfg.server_origin = parsed.origin().ascii_serialization();
+        cfg.allow_lan_http_crypto = parsed.scheme() == "http"
+            && parsed.host_str().map(is_private_lan_host).unwrap_or(false);
     }
     cfg
 }
@@ -2059,12 +2155,47 @@ fn launch_swap_and_restart(staged_path: &PathBuf) -> Result<(), String> {
     Ok(())
 }
 
-fn settings_html(current_url: &str, config_path: &str, app_dir: &str, close_to_tray: bool) -> String {
+fn settings_html(
+    current_url: &str,
+    config_path: &str,
+    app_dir: &str,
+    close_to_tray: bool,
+    first_run: bool,
+) -> String {
     let escaped_url = escape_html(current_url);
     let escaped_cfg = escape_html(config_path);
     let escaped_app = escape_html(app_dir);
     let escaped_ver = escape_html(DESKTOP_VERSION);
     let tray_checked = if close_to_tray { "checked" } else { "" };
+    let heading_title = if first_run {
+        "Connect to RelayNAS"
+    } else {
+        "RelayNAS Rust Desktop"
+    };
+    let subtitle = if first_run {
+        "Enter your RelayNAS subdomain (e.g. chat.yourdomain.net) or TrueNAS LAN IP to connect. It will be saved locally for future launches."
+    } else {
+        "Enter your TrueNAS LAN IP or Cloudflare Tunnel URL. Saved locally for next launch."
+    };
+    let back_button_html = if first_run {
+        ""
+    } else {
+        r#"<button type="button" id="back-btn" class="back">Back to RelayNAS</button>"#
+    };
+    let updates_section_html = if first_run {
+        String::new()
+    } else {
+        format!(
+            r#"<div class="section">
+      <div class="section-title">Desktop App Auto-Updates</div>
+      <div class="row">
+        <button type="button" id="check-update" class="btn-secondary">Check for Updates</button>
+        <button type="button" id="install-update" class="btn-update">Update &amp; Restart</button>
+      </div>
+      <div id="update-status" class="status-box">Installed version: v{escaped_ver}. Updates are verified via SHA-256 before installing.</div>
+    </div>"#
+        )
+    };
     format!(
         r#"<!doctype html>
 <html>
@@ -2074,12 +2205,15 @@ fn settings_html(current_url: &str, config_path: &str, app_dir: &str, close_to_t
 <style>
   * {{ box-sizing: border-box; }}
   body {{ margin: 0; font-family: system-ui, -apple-system, sans-serif; background: #0B0F17; color: #E6EDF3; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 20px; }}
-  .card {{ width: 100%; max-width: 480px; padding: 28px; border-radius: 14px; background: #131922; border: 1px solid #243041; }}
+  .card {{ width: 100%; max-width: 480px; padding: 28px; border-radius: 14px; background: #131922; border: 1px solid #243041; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.45); }}
   h1 {{ margin: 0 0 8px; font-size: 18px; display: flex; align-items: center; justify-content: space-between; }}
   .ver {{ font-size: 12px; font-family: ui-monospace, monospace; color: #38BDF8; font-weight: 500; }}
   p {{ margin: 0 0 16px; font-size: 13px; color: #8B949E; line-height: 1.5; }}
   label {{ display: block; font-size: 12px; color: #CBD5E1; margin-bottom: 6px; }}
-  input[type="url"] {{ width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #303D50; background: #0B0F17; color: #F8FAFC; font-family: ui-monospace, monospace; font-size: 13px; }}
+  input[type="text"] {{ width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid #303D50; background: #0B0F17; color: #F8FAFC; font-family: ui-monospace, monospace; font-size: 13px; }}
+  input[type="text"]:focus {{ outline: none; border-color: #0095D5; box-shadow: 0 0 0 2px rgba(0, 149, 213, 0.25); }}
+  .hint {{ margin-top: 6px; font-size: 11px; color: #7D8C9F; line-height: 1.45; }}
+  .err {{ margin-top: 10px; padding: 9px 11px; border-radius: 8px; background: rgba(220, 38, 38, 0.14); border: 1px solid rgba(239, 68, 68, 0.35); color: #FCA5A5; font-size: 12px; display: none; }}
   .check-row {{ display: flex; align-items: center; gap: 8px; margin-top: 12px; font-size: 12px; color: #CBD5E1; cursor: pointer; }}
   .check-row input {{ width: auto; accent-color: #0095D5; }}
   .btn-primary {{ margin-top: 14px; width: 100%; padding: 10px 14px; border-radius: 8px; border: 0; background: #0095D5; color: #fff; font-weight: 600; font-size: 13px; cursor: pointer; }}
@@ -2099,25 +2233,20 @@ fn settings_html(current_url: &str, config_path: &str, app_dir: &str, close_to_t
 </head>
 <body>
   <div class="card">
-    <h1><span>RelayNAS Rust Desktop</span><span class="ver">v{escaped_ver}</span></h1>
-    <p>Enter your TrueNAS LAN IP or Cloudflare Tunnel URL. Saved locally for next launch.</p>
-    <form id="f">
-      <label for="u">Server URL</label>
-      <input id="u" type="url" required value="{escaped_url}" />
+    <h1><span>{heading_title}</span><span class="ver">v{escaped_ver}</span></h1>
+    <p>{subtitle}</p>
+    <form id="f" novalidate>
+      <label for="u">Server Address (Subdomain or LAN IP)</label>
+      <input id="u" type="text" inputmode="url" autocomplete="url" autofocus required placeholder="https://chat.myserver.com or 192.168.1.50:30008" value="{escaped_url}" />
+      <div class="hint">Tip: You can type just your subdomain (e.g. <code>chat.myserver.com</code>) — <code>https://</code> is added automatically. Press <code>Ctrl+Shift+S</code> anytime to change servers.</div>
+      <div id="err-box" class="err" role="alert"></div>
       <label class="check-row">
         <input id="tray-toggle" type="checkbox" {tray_checked} />
         <span>Keep running in System Tray when closing window</span>
       </label>
       <button type="submit" class="btn-primary">Connect &amp; Save</button>
     </form>
-    <div class="section">
-      <div class="section-title">Desktop App Auto-Updates</div>
-      <div class="row">
-        <button type="button" id="check-update" class="btn-secondary">Check for Updates</button>
-        <button type="button" id="install-update" class="btn-update">Update &amp; Restart</button>
-      </div>
-      <div id="update-status" class="status-box">Installed version: v{escaped_ver}. Updates are verified via SHA-256 before installing.</div>
-    </div>
+    {updates_section_html}
     <div class="section">
       <div class="section-title">Local Folders</div>
       <div class="row">
@@ -2129,7 +2258,7 @@ fn settings_html(current_url: &str, config_path: &str, app_dir: &str, close_to_t
         <div>App dir: {escaped_app}</div>
       </div>
     </div>
-    <button type="button" id="back-btn" class="back">Back to RelayNAS</button>
+    {back_button_html}
   </div>
   <script>
     window.__relayNasNativeEvent = function(ev) {{
@@ -2142,33 +2271,79 @@ fn settings_html(current_url: &str, config_path: &str, app_dir: &str, close_to_t
         }}
       }}
     }};
+    function normalizeInputUrl(raw) {{
+      var v = (raw || '').trim();
+      if (!v || /[\\r\\n\\s"'<>]/.test(v)) return null;
+      if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\\/\\//.test(v)) {{
+        var hostPart = v.split('/')[0].split(':')[0].toLowerCase();
+        var isLocal = hostPart === 'localhost' || hostPart === '127.0.0.1' || /^(10\\.|192\\.168\\.|172\\.(1[6-9]|2\\d|3[01])\\.|100\\.(6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.)/.test(hostPart) || hostPart.endsWith('.local') || hostPart.endsWith('.lan') || hostPart.indexOf('.') === -1;
+        v = (isLocal ? 'http://' : 'https://') + v;
+      }}
+      try {{
+        var parsed = new URL(v);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+        if (parsed.username || parsed.password || !parsed.hostname) return null;
+        var h = parsed.hostname.toLowerCase();
+        if (h === 'yourdomain.com' || h.endsWith('.yourdomain.com') || h === 'example.com' || h.endsWith('.example.com')) return null;
+        return parsed.origin + parsed.pathname.replace(/\\/+$/, '');
+      }} catch (e) {{
+        return null;
+      }}
+    }}
+    function showError(msg) {{
+      var el = document.getElementById('err-box');
+      if (!el) return;
+      if (msg) {{
+        el.textContent = msg;
+        el.style.display = 'block';
+      }} else {{
+        el.textContent = '';
+        el.style.display = 'none';
+      }}
+    }}
     document.getElementById('f').addEventListener('submit', function(e) {{
       e.preventDefault();
-      var v = document.getElementById('u').value.trim();
+      var raw = document.getElementById('u').value;
+      var normalized = normalizeInputUrl(raw);
+      if (!normalized) {{
+        showError('Please enter your real RelayNAS subdomain (e.g. https://chat.myserver.com) or TrueNAS LAN IP.');
+        return;
+      }}
+      showError('');
+      document.getElementById('u').value = normalized;
       var tray = document.getElementById('tray-toggle').checked;
       if (window.ipc) {{
         window.ipc.postMessage('set_close_to_tray:' + (tray ? 'true' : 'false'));
-        if (v) window.ipc.postMessage('set_url:' + v);
+        window.ipc.postMessage('set_url:' + normalized);
       }}
     }});
     document.getElementById('tray-toggle').addEventListener('change', function(e) {{
       if (window.ipc) window.ipc.postMessage('set_close_to_tray:' + (e.target.checked ? 'true' : 'false'));
     }});
-    document.getElementById('check-update').addEventListener('click', function() {{
-      if (window.ipc) window.ipc.postMessage('check_for_updates');
-    }});
-    document.getElementById('install-update').addEventListener('click', function() {{
-      if (window.ipc) window.ipc.postMessage('install_update');
-    }});
+    var checkBtn = document.getElementById('check-update');
+    if (checkBtn) {{
+      checkBtn.addEventListener('click', function() {{
+        if (window.ipc) window.ipc.postMessage('check_for_updates');
+      }});
+    }}
+    var installBtn = document.getElementById('install-update');
+    if (installBtn) {{
+      installBtn.addEventListener('click', function() {{
+        if (window.ipc) window.ipc.postMessage('install_update');
+      }});
+    }}
     document.getElementById('open-cfg').addEventListener('click', function() {{
       if (window.ipc) window.ipc.postMessage('open_config_dir');
     }});
     document.getElementById('open-app').addEventListener('click', function() {{
       if (window.ipc) window.ipc.postMessage('open_app_dir');
     }});
-    document.getElementById('back-btn').addEventListener('click', function() {{
-      if (window.ipc) window.ipc.postMessage('back_to_app');
-    }});
+    var backBtn = document.getElementById('back-btn');
+    if (backBtn) {{
+      backBtn.addEventListener('click', function() {{
+        if (window.ipc) window.ipc.postMessage('back_to_app');
+      }});
+    }}
   </script>
 </body>
 </html>"#
@@ -2377,12 +2552,14 @@ fn main() -> wry::Result<()> {
         });
     }
 
-    let allowed_origin = config.server_origin.clone();
+    let needs_setup = is_placeholder_or_empty_url(&config.server_url);
+    let allowed_origin = Arc::new(Mutex::new(config.server_origin.clone()));
+    let nav_allowed_origin = Arc::clone(&allowed_origin);
     let ipc_proxy = proxy.clone();
     let ipc_ptt = Arc::clone(&shared_ptt);
     let cfg_path_json = serde_json::to_string(&config_path_str).unwrap_or_else(|_| serde_json::json!("").to_string());
     let app_dir_json = serde_json::to_string(&app_dir_str).unwrap_or_else(|_| serde_json::json!("").to_string());
-    let ver_json = serde_json::to_string(DESKTOP_VERSION).unwrap_or_else(|_| serde_json::json!("2.4.0").to_string());
+    let ver_json = serde_json::to_string(DESKTOP_VERSION).unwrap_or_else(|_| serde_json::json!("2.5.0").to_string());
     let init_script = format!(
         r#"
       window.__RELAYNAS_RUST__ = {{ version: {ver_json}, autoUpdate: true, globalPtt: true, systemTray: true, openFolders: true, configPath: {cfg_path_json}, appDir: {app_dir_json} }};
@@ -2395,8 +2572,8 @@ fn main() -> wry::Result<()> {
     "#
     );
 
-    // Silent background update check 4 seconds after launch
-    {
+    // Silent background update check 4 seconds after launch (only when a real server is configured)
+    if !needs_setup {
         let boot_update_proxy = proxy.clone();
         thread::spawn(move || {
             thread::sleep(Duration::from_secs(4));
@@ -2407,17 +2584,18 @@ fn main() -> wry::Result<()> {
     // Persistent WebView profile directory ensures login sessions & preferences survive app restarts
     let mut web_context = WebContext::new(webview_data_dir());
 
-    let webview_builder = WebViewBuilder::with_web_context(&mut web_context)
-        .with_url(&config.server_url)
+    let mut webview_builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color((11, 15, 23, 255))
         .with_initialization_script(&init_script)
         .with_navigation_handler(move |uri: String| {
-            if uri.starts_with("about:") || uri.starts_with("data:") {
+            if uri.starts_with("about:") || uri.starts_with("data:") || uri.starts_with("wry:") {
                 return true;
             }
             if let Some(parsed) = is_valid_http_url(&uri) {
-                if parsed.origin().ascii_serialization() == allowed_origin {
-                    return true;
+                if let Ok(guard) = nav_allowed_origin.lock() {
+                    if !guard.is_empty() && parsed.origin().ascii_serialization() == *guard {
+                        return true;
+                    }
                 }
                 let _ = open::that_detached(uri);
             }
@@ -2447,7 +2625,7 @@ fn main() -> wry::Result<()> {
                 let enabled = raw_tray.trim() == "true";
                 let _ = ipc_proxy.send_event(UserEvent::SetCloseToTray(enabled));
             } else if let Some(raw_url) = body.strip_prefix("set_url:") {
-                if let Some(parsed) = is_valid_http_url(raw_url) {
+                if let Some(parsed) = normalize_user_server_input(raw_url) {
                     let clean = parsed.as_str().trim_end_matches('/').to_string();
                     let _ = ipc_proxy.send_event(UserEvent::Navigate(clean));
                 }
@@ -2467,6 +2645,18 @@ fn main() -> wry::Result<()> {
                 }
             }
         });
+
+    if needs_setup {
+        webview_builder = webview_builder.with_html(settings_html(
+            "",
+            &config_path_str,
+            &app_dir_str,
+            config.close_to_tray,
+            true,
+        ));
+    } else {
+        webview_builder = webview_builder.with_url(&config.server_url);
+    }
 
     #[cfg(target_os = "linux")]
     let mut webview = Some({
@@ -2572,17 +2762,29 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::OpenSettings) => {
                 if let Some(ref wv) = webview {
+                    let first_run = is_placeholder_or_empty_url(&config.server_url);
                     let _ = wv.load_html(&settings_html(
-                        &config.server_url,
+                        if first_run { "" } else { &config.server_url },
                         &config_path_str,
                         &app_dir_str,
                         config.close_to_tray,
+                        first_run,
                     ));
                 }
             }
             Event::UserEvent(UserEvent::BackToApp) => {
                 if let Some(ref wv) = webview {
-                    let _ = wv.load_url(&config.server_url);
+                    if is_placeholder_or_empty_url(&config.server_url) {
+                        let _ = wv.load_html(&settings_html(
+                            "",
+                            &config_path_str,
+                            &app_dir_str,
+                            config.close_to_tray,
+                            true,
+                        ));
+                    } else {
+                        let _ = wv.load_url(&config.server_url);
+                    }
                 }
             }
             Event::UserEvent(UserEvent::OpenConfigDir) => {
@@ -2596,13 +2798,19 @@ fn main() -> wry::Result<()> {
                 save_config(&config);
             }
             Event::UserEvent(UserEvent::Navigate(next_url)) => {
-                if let Some(parsed) = is_valid_http_url(&next_url) {
-                    config.server_url = next_url.clone();
-                    config.server_origin = parsed.origin().ascii_serialization();
-                    config.allow_lan_http_crypto = next_url.starts_with("http://");
+                if let Some(parsed) = normalize_user_server_input(&next_url) {
+                    let clean_url = parsed.as_str().trim_end_matches('/').to_string();
+                    let next_origin = parsed.origin().ascii_serialization();
+                    config.server_url = clean_url.clone();
+                    config.server_origin = next_origin.clone();
+                    config.allow_lan_http_crypto = parsed.scheme() == "http"
+                        && parsed.host_str().map(is_private_lan_host).unwrap_or(false);
+                    if let Ok(mut guard) = allowed_origin.lock() {
+                        *guard = next_origin;
+                    }
                     save_config(&config);
                     if let Some(ref wv) = webview {
-                        let _ = wv.load_url(&next_url);
+                        let _ = wv.load_url(&clean_url);
                     }
                 }
             }
@@ -2662,6 +2870,17 @@ fn main() -> wry::Result<()> {
             }
             Event::UserEvent(UserEvent::CheckForUpdates(manual)) => {
                 if update_in_progress.load(Ordering::SeqCst) {
+                    return;
+                }
+                if is_placeholder_or_empty_url(&config.server_url) {
+                    if manual {
+                        let _ = proxy.send_event(UserEvent::UpdateStatus(UpdateStatusEvent {
+                            state: "error".to_string(),
+                            message: "Configure your RelayNAS server URL first before checking for updates.".to_string(),
+                            version: None,
+                            release_url: None,
+                        }));
+                    }
                     return;
                 }
                 let srv_url = config.server_url.clone();

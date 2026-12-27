@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { generateRelayNasIconPng, generateRelayNasIco } from './desktopIcon';
 import {
+  DESKTOP_SHELL_VERSION,
   generateDesktopArchiveEntries,
   generateDesktopBundleFiles,
   getDesktopZipFilename,
@@ -224,3 +225,94 @@ test('generateDesktopBundleFiles preserves hardened Electron and Tauri v2 source
   assert.ok(tauriFiles.some((f) => f.path === 'src-tauri/icons/icon.ico' && f.isBinary));
   assert.equal(JSON.parse(tauriConf.content).app.windows[0].url, 'https://chat.homelab.local');
 });
+
+test('Rust desktop app opens first-run setup when serverUrl is placeholder, missing, or deleted and updates allowed origin dynamically', () => {
+  assert.equal(DESKTOP_SHELL_VERSION, '2.5.0');
+
+  const rustPlaceholder = generateDesktopArchiveEntries('https://chat.yourdomain.com', 'rust', 'windows');
+  const mainRsEntry = rustPlaceholder.find((e) => e.path === 'src/main.rs');
+  assert.ok(mainRsEntry && typeof mainRsEntry.data === 'string');
+  const mainRs = mainRsEntry.data;
+
+  // Config resilience: deleting serverUrl from server-config.json must deserialize cleanly
+  assert.ok(mainRs.includes('#[derive(Debug, Clone, Serialize, Deserialize, Default)]'));
+  assert.ok(mainRs.includes('#[serde(default)]\n    server_url: String,'));
+
+  // Placeholder & empty URL detection + bare subdomain normalization
+  assert.ok(mainRs.includes('fn is_placeholder_or_empty_url(raw: &str) -> bool'));
+  assert.ok(mainRs.includes('fn normalize_user_server_input(raw: &str) -> Option<Url>'));
+  assert.ok(mainRs.includes('h == "yourdomain.com"'));
+  assert.ok(mainRs.includes('let needs_setup = is_placeholder_or_empty_url(&config.server_url);'));
+
+  // Owned String passed to wry::WebViewBuilder::with_html (wry 0.47 requires impl Into<String>)
+  assert.ok(mainRs.includes('webview_builder = webview_builder.with_html(settings_html('));
+  assert.ok(!mainRs.includes('webview_builder.with_html(&settings_html('));
+
+  // Dynamic allowed_origin updated before navigating so new subdomains load inside the app window
+  assert.ok(mainRs.includes('let allowed_origin = Arc::new(Mutex::new(config.server_origin.clone()));'));
+  assert.ok(mainRs.includes('if let Ok(mut guard) = allowed_origin.lock() {\n                        *guard = next_origin;\n                    }'));
+  assert.ok(mainRs.includes('uri.starts_with("about:") || uri.starts_with("data:") || uri.starts_with("wry:")'));
+
+  // No raw CR bytes in src/main.rs
+  assert.ok(!mainRs.includes('\r'));
+
+  // Verify Rust format!(r#"..."#) brace escaping inside settings_html
+  const htmlMatch = mainRs.match(/fn settings_html[\s\S]*?format!\(\s*r#"(<!doctype html>[\s\S]*?<\/html>)"#/);
+  assert.ok(htmlMatch, 'settings_html format! template must be present');
+  const formatTemplate = htmlMatch[1];
+
+  // Strip doubled {{ and }} and verify every remaining single {name} is a valid Rust placeholder
+  const allowedPlaceholders = new Set([
+    'heading_title',
+    'escaped_ver',
+    'subtitle',
+    'escaped_url',
+    'tray_checked',
+    'updates_section_html',
+    'escaped_cfg',
+    'escaped_app',
+    'back_button_html',
+  ]);
+  const withoutEscapedBraces = formatTemplate.replace(/\{\{|\}\}/g, '');
+  const singleBraces = withoutEscapedBraces.match(/\{[^}]*\}|[{}]/g) || [];
+  assert.ok(singleBraces.length > 0);
+  for (const token of singleBraces) {
+    assert.ok(
+      token.startsWith('{') && token.endsWith('}') && allowedPlaceholders.has(token.slice(1, -1)),
+      `Unexpected unescaped Rust format brace token in settings_html: ${token}`
+    );
+  }
+
+  // Extract the rendered inline <script> and verify syntax + normalizeInputUrl behavior
+  const unescapedHtml = formatTemplate.replace(/\{\{/g, '{').replace(/\}\}/g, '}');
+  const scriptMatch = unescapedHtml.match(/<script>([\s\S]*?)<\/script>/);
+  assert.ok(scriptMatch, 'settings_html must contain inline script');
+  const scriptCode = scriptMatch[1];
+
+  // Syntax check full script (without running DOM bindings)
+  assert.doesNotThrow(() => new Function(scriptCode));
+
+  // Extract and execute normalizeInputUrl directly
+  const fnMatch = scriptCode.match(/function normalizeInputUrl\(raw\)\s*\{[\s\S]*?\n    \}/);
+  assert.ok(fnMatch, 'normalizeInputUrl helper must exist in settings_html script');
+  const normalizeInputUrl = new Function(`${fnMatch[0]}; return normalizeInputUrl;`)() as (
+    raw: string
+  ) => string | null;
+
+  assert.equal(normalizeInputUrl('chat.myhomelab.net'), 'https://chat.myhomelab.net');
+  assert.equal(normalizeInputUrl('https://chat.myhomelab.net/'), 'https://chat.myhomelab.net');
+  assert.equal(normalizeInputUrl('192.168.1.50:30008'), 'http://192.168.1.50:30008');
+  assert.equal(normalizeInputUrl('100.88.12.5:3000'), 'http://100.88.12.5:3000');
+  assert.equal(normalizeInputUrl('truenas.local:30008'), 'http://truenas.local:30008');
+  assert.equal(normalizeInputUrl('http://localhost:3000/'), 'http://localhost:3000');
+
+  assert.equal(normalizeInputUrl(''), null);
+  assert.equal(normalizeInputUrl('chat.yourdomain.com'), null);
+  assert.equal(normalizeInputUrl('https://chat.yourdomain.com'), null);
+  assert.equal(normalizeInputUrl('https://example.com'), null);
+  assert.equal(normalizeInputUrl('javascript:alert(1)'), null);
+  assert.equal(normalizeInputUrl('file:///etc/passwd'), null);
+  assert.equal(normalizeInputUrl('https://user:pass@chat.myhomelab.net'), null);
+  assert.equal(normalizeInputUrl('chat.myhomelab.net bad'), null);
+});
+
