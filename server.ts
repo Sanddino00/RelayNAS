@@ -21,6 +21,14 @@ import {
   type UserProfile,
 } from './src/shared/types';
 import {
+  ALLOWED_BACKGROUND_MIMES,
+  SERVER_BACKGROUND_MAX_BYTES,
+  detectAllowedBackgroundMimeFromBytes,
+  getSafeExtensionForBackgroundMime,
+  parseStoredServerThemeConfig,
+  sanitizeServerThemeConfig,
+} from './src/shared/appearance';
+import {
   initDatabaseContext,
   saveNasConfig,
   rebindDatabasePath,
@@ -43,6 +51,7 @@ import {
   getStorageStats,
   getIconsDir,
   getReactionsDir,
+  getBackgroundsDir,
   groupReactions,
   buildVoiceIceConfig,
   getServerInvites,
@@ -2582,6 +2591,338 @@ app.patch('/api/servers/:serverId', requireAuth, (req: AuthedRequest, res) => {
   const updated = getServersForUser(ctx.db, req.user!.id, 'admin').find((s) => s.id === serverId);
   broadcastEvent({ type: 'server:updated', server: updated });
   res.json({ server: updated });
+});
+
+// Upload Server Background Wallpaper (Image, GIF, or MP4/WebM up to 50 MB) — requires manageServer
+app.post('/api/servers/:serverId/background', requireAuth, (req: AuthedRequest, res) => {
+  if (!checkServerMemoryBudget(res)) return;
+  const serverId = String(req.params.serverId);
+  const perm = getMemberPermissionContext(serverId, req.user!);
+  if (!perm.isMember || !hasPermission(req.user!.globalRole, perm.isOwner, perm.rolePermissions, 'manageServer')) {
+    res.status(403).json({ error: 'Missing permission: manageServer.' });
+    return;
+  }
+
+  const srvExists = ctx.db.prepare('SELECT id FROM servers WHERE id = ?').get(serverId);
+  if (!srvExists) {
+    res.status(404).json({ error: 'Server not found.' });
+    return;
+  }
+
+  const backgroundsDir = getBackgroundsDir(ctx.config);
+  let responded = false;
+  let uploadedBg: { id: string; mimeType: string; fileSize: number } | null = null;
+  let uploadError: { status: number; message: string } | null = null;
+  const filePromises: Promise<void>[] = [];
+
+  const busboy = Busboy({
+    headers: req.headers,
+    limits: {
+      fileSize: SERVER_BACKGROUND_MAX_BYTES,
+      files: 1,
+      fields: 4,
+    },
+  });
+
+  busboy.on('file', (_fieldname, fileStream, info) => {
+    const declaredMime = (info.mimeType || '').toLowerCase().split(';')[0].trim();
+    if (!ALLOWED_BACKGROUND_MIMES.has(declaredMime)) {
+      uploadError = {
+        status: 400,
+        message: 'Unsupported background format. Use PNG, JPEG, WebP, GIF, AVIF, MP4, or WebM.',
+      };
+      fileStream.resume();
+      return;
+    }
+
+    const bgId = `bg_${crypto.randomUUID().replace(/-/g, '').slice(0, 16)}`;
+    const tempFilename = `${bgId}.tmp`;
+    const tempPath = resolveSafeChildPath(backgroundsDir, tempFilename);
+    let exceeded = false;
+
+    fileStream.on('limit', () => {
+      exceeded = true;
+      uploadError = { status: 413, message: 'Server background exceeds the 50 MB limit.' };
+    });
+
+    const p = (async () => {
+      let fileSize = 0;
+      const headerChunks: Buffer[] = [];
+      let headerBytes = 0;
+
+      const inspector = new Transform({
+        transform(chunk: Buffer, _enc, cb) {
+          fileSize += chunk.length;
+          if (headerBytes < 64) {
+            const take = chunk.subarray(0, Math.min(chunk.length, 64 - headerBytes));
+            headerChunks.push(Buffer.from(take));
+            headerBytes += take.length;
+          }
+          cb(null, chunk);
+        },
+      });
+
+      const writeStream = fs.createWriteStream(tempPath);
+      try {
+        await pipeline(fileStream, inspector, writeStream);
+      } catch {
+        try {
+          if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      if (exceeded || fileSize === 0) {
+        try {
+          if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      const headerBuf = Buffer.concat(headerChunks);
+      const verifiedMime = detectAllowedBackgroundMimeFromBytes(headerBuf, declaredMime);
+      const safeExt = verifiedMime ? getSafeExtensionForBackgroundMime(verifiedMime) : null;
+      if (!verifiedMime || !safeExt) {
+        try {
+          if (fs.existsSync(tempPath)) fs.unlinkSync(tempPath);
+        } catch {
+          // ignore
+        }
+        uploadError = {
+          status: 400,
+          message: 'File signature does not match a supported image, GIF, or MP4/WebM video.',
+        };
+        return;
+      }
+
+      const storedFilename = `${bgId}.${safeExt}`;
+      const finalPath = resolveSafeChildPath(backgroundsDir, storedFilename);
+      fs.renameSync(tempPath, finalPath);
+
+      ctx.db
+        .prepare(
+          `INSERT INTO server_backgrounds (id, server_id, uploader_id, mime_type, file_size, stored_filename, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(bgId, serverId, req.user!.id, verifiedMime, fileSize, storedFilename, Date.now());
+
+      uploadedBg = { id: bgId, mimeType: verifiedMime, fileSize };
+    })();
+
+    filePromises.push(p);
+  });
+
+  busboy.on('error', (err: Error) => {
+    if (!responded) {
+      responded = true;
+      res.status(400).json({ error: `Background upload failed: ${err.message}` });
+    }
+  });
+
+  busboy.on('finish', async () => {
+    await Promise.all(filePromises);
+    if (responded) return;
+    responded = true;
+    if (uploadError) {
+      res.status(uploadError.status).json({ error: uploadError.message });
+      return;
+    }
+    if (!uploadedBg) {
+      res.status(400).json({ error: 'No valid background file was provided.' });
+      return;
+    }
+    res.status(201).json({ background: uploadedBg });
+  });
+
+  req.pipe(busboy);
+});
+
+// Update Server Theme & Background Settings — requires manageServer
+app.patch('/api/servers/:serverId/theme', requireAuth, (req: AuthedRequest, res) => {
+  const serverId = String(req.params.serverId);
+  const perm = getMemberPermissionContext(serverId, req.user!);
+  if (!perm.isMember || !hasPermission(req.user!.globalRole, perm.isOwner, perm.rolePermissions, 'manageServer')) {
+    res.status(403).json({ error: 'Missing permission: manageServer.' });
+    return;
+  }
+
+  const existing = ctx.db.prepare('SELECT id, name FROM servers WHERE id = ?').get(serverId) as
+    | { id: string; name: string }
+    | undefined;
+  if (!existing) {
+    res.status(404).json({ error: 'Server not found.' });
+    return;
+  }
+
+  const { themeConfig } = req.body as { themeConfig?: unknown };
+  let sanitized = themeConfig === null ? null : sanitizeServerThemeConfig(themeConfig);
+
+  if (sanitized?.backgroundId) {
+    const bgRow = ctx.db
+      .prepare('SELECT id, mime_type FROM server_backgrounds WHERE id = ? AND server_id = ?')
+      .get(sanitized.backgroundId, serverId) as { id: string; mime_type: string } | undefined;
+    if (!bgRow) {
+      res.status(400).json({ error: 'Referenced server background does not belong to this server.' });
+      return;
+    }
+    sanitized = {
+      ...sanitized,
+      backgroundMimeType: bgRow.mime_type,
+    };
+  }
+
+  // Clean up any unreferenced background files belonging to this server
+  const keepBgId = sanitized?.backgroundId ?? null;
+  const staleBgs = (
+    keepBgId
+      ? ctx.db
+          .prepare('SELECT id, stored_filename FROM server_backgrounds WHERE server_id = ? AND id != ?')
+          .all(serverId, keepBgId)
+      : ctx.db
+          .prepare('SELECT id, stored_filename FROM server_backgrounds WHERE server_id = ?')
+          .all(serverId)
+  ) as Array<{ id: string; stored_filename: string }>;
+
+  const backgroundsDir = getBackgroundsDir(ctx.config);
+  for (const stale of staleBgs) {
+    try {
+      const target = resolveSafeChildPath(backgroundsDir, stale.stored_filename);
+      if (fs.existsSync(target)) fs.unlinkSync(target);
+    } catch {
+      // ignore cleanup errors
+    }
+    ctx.db.prepare('DELETE FROM server_backgrounds WHERE id = ?').run(stale.id);
+  }
+
+  ctx.db
+    .prepare('UPDATE servers SET theme_json = ? WHERE id = ?')
+    .run(sanitized ? JSON.stringify(sanitized) : null, serverId);
+
+  recordAuditLog(
+    ctx.db,
+    serverId,
+    req.user!.id,
+    'server.theme_updated',
+    sanitized?.enabled
+      ? `Updated custom theme & background for "${existing.name}"`
+      : `Disabled custom theme for "${existing.name}"`
+  );
+
+  const updated = getServersForUser(ctx.db, req.user!.id, req.user!.globalRole).find((s) => s.id === serverId);
+  broadcastEvent({ type: 'server:updated', serverId });
+  res.json({ server: updated });
+});
+
+// Remove Server Background Wallpaper — requires manageServer
+app.delete('/api/servers/:serverId/background', requireAuth, (req: AuthedRequest, res) => {
+  const serverId = String(req.params.serverId);
+  const perm = getMemberPermissionContext(serverId, req.user!);
+  if (!perm.isMember || !hasPermission(req.user!.globalRole, perm.isOwner, perm.rolePermissions, 'manageServer')) {
+    res.status(403).json({ error: 'Missing permission: manageServer.' });
+    return;
+  }
+
+  const srv = ctx.db.prepare('SELECT id, name, theme_json FROM servers WHERE id = ?').get(serverId) as
+    | { id: string; name: string; theme_json: string | null }
+    | undefined;
+  if (!srv) {
+    res.status(404).json({ error: 'Server not found.' });
+    return;
+  }
+
+  const bgs = ctx.db
+    .prepare('SELECT id, stored_filename FROM server_backgrounds WHERE server_id = ?')
+    .all(serverId) as Array<{ id: string; stored_filename: string }>;
+  const backgroundsDir = getBackgroundsDir(ctx.config);
+  for (const bg of bgs) {
+    try {
+      const target = resolveSafeChildPath(backgroundsDir, bg.stored_filename);
+      if (fs.existsSync(target)) fs.unlinkSync(target);
+    } catch {
+      // ignore
+    }
+  }
+  ctx.db.prepare('DELETE FROM server_backgrounds WHERE server_id = ?').run(serverId);
+
+  const parsed = parseStoredServerThemeConfig(srv.theme_json);
+  const nextTheme = parsed
+    ? { ...parsed, backgroundId: null, backgroundMimeType: null }
+    : null;
+  ctx.db
+    .prepare('UPDATE servers SET theme_json = ? WHERE id = ?')
+    .run(nextTheme ? JSON.stringify(nextTheme) : null, serverId);
+
+  const updated = getServersForUser(ctx.db, req.user!.id, req.user!.globalRole).find((s) => s.id === serverId);
+  broadcastEvent({ type: 'server:updated', serverId });
+  res.json({ server: updated });
+});
+
+// Stream Authenticated Server Background Wallpaper (supports HTTP Range for MP4/WebM)
+app.get('/api/server-backgrounds/:backgroundId', requireAuth, (req: AuthedRequest, res) => {
+  const backgroundId = String(req.params.backgroundId);
+  if (!/^bg_[a-zA-Z0-9_-]{6,32}$/.test(backgroundId)) {
+    res.status(400).json({ error: 'Invalid background ID.' });
+    return;
+  }
+
+  const row = ctx.db
+    .prepare('SELECT server_id, mime_type, file_size, stored_filename FROM server_backgrounds WHERE id = ?')
+    .get(backgroundId) as
+    | { server_id: string; mime_type: string; file_size: number; stored_filename: string }
+    | undefined;
+
+  if (!row) {
+    res.status(404).json({ error: 'Server background not found.' });
+    return;
+  }
+
+  const perm = getMemberPermissionContext(row.server_id, req.user!);
+  if (!perm.isMember && req.user!.globalRole !== 'admin') {
+    res.status(403).json({ error: 'You do not have access to this server background.' });
+    return;
+  }
+
+  let filePath: string;
+  try {
+    filePath = resolveSafeChildPath(getBackgroundsDir(ctx.config), row.stored_filename);
+  } catch {
+    res.status(400).json({ error: 'Invalid background path.' });
+    return;
+  }
+
+  if (!fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Server background file missing on NAS.' });
+    return;
+  }
+
+  const stat = fs.statSync(filePath);
+  const totalSize = stat.size;
+  res.setHeader('Content-Type', row.mime_type);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', 'sandbox');
+  res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.setHeader('Accept-Ranges', 'bytes');
+
+  const rangeHeader = req.headers.range;
+  if (rangeHeader && /^bytes=\d*-\d*$/.test(rangeHeader)) {
+    const [startStr, endStr] = rangeHeader.replace('bytes=', '').split('-');
+    const start = startStr ? Number.parseInt(startStr, 10) : 0;
+    const end = endStr ? Math.min(Number.parseInt(endStr, 10), totalSize - 1) : totalSize - 1;
+    if (Number.isFinite(start) && Number.isFinite(end) && start <= end && start < totalSize) {
+      res.status(206);
+      res.setHeader('Content-Range', `bytes ${start}-${end}/${totalSize}`);
+      res.setHeader('Content-Length', String(end - start + 1));
+      fs.createReadStream(filePath, { start, end }).pipe(res);
+      return;
+    }
+  }
+
+  res.setHeader('Content-Length', String(totalSize));
+  fs.createReadStream(filePath).pipe(res);
 });
 
 app.delete('/api/servers/:serverId', requireAuth, (req: AuthedRequest, res) => {

@@ -27,6 +27,8 @@ import {
   GripVertical,
   ArrowUp,
   ArrowDown,
+  Palette,
+  Film,
 } from 'lucide-react';
 import {
   DEFAULT_MEMBER_PERMISSIONS,
@@ -42,19 +44,30 @@ import {
   type ServerPermissions,
   type ServerRole,
   type ServerSummary,
+  type ServerThemeColors,
+  type ServerThemeConfig,
   type UserProfile,
 } from '../shared/types';
 import {
+  SERVER_BACKGROUND_MAX_BYTES,
+  getBackgroundMediaKind,
+} from '../shared/appearance';
+import {
   apiRequest,
+  deleteServerBackground,
   formatBytesClient,
+  updateServerTheme,
   uploadCustomIcon,
   uploadCustomReaction,
+  uploadServerBackground,
 } from '../client/api';
 import {
   copyTextToClipboard,
   generateAndWrapServerRoomKey,
   generateRandomId,
 } from '../client/cryptoClient';
+import { THEME_PRESETS, getDefaultTheme } from '../client/theme';
+import { getOrFetchServerBackgroundUrl } from '../client/wallpaperStore';
 import { BotTag, CustomIconImg, CustomReactionMedia, RoleIconInline } from './MediaAsset';
 import { AvatarCropModal } from './AvatarCropModal';
 import { RetentionSelector } from './RetentionSelector';
@@ -1313,6 +1326,7 @@ export function EditChannelModal({
 
 type ServerSettingsTab =
   | 'profile'
+  | 'theme'
   | 'retention'
   | 'roles'
   | 'bot'
@@ -1371,6 +1385,41 @@ export function ServerSettingsModal({
   );
   const [savingChannelRetentionId, setSavingChannelRetentionId] = useState<string | null>(null);
 
+  // Server theme & background state
+  const existingTheme = server.themeConfig || null;
+  const fallbackThemeColors: ServerThemeColors = {
+    bgMain: getDefaultTheme().bgMain,
+    bgSidebar: getDefaultTheme().bgSidebar,
+    bgRail: getDefaultTheme().bgRail,
+    bgSurface: getDefaultTheme().bgSurface,
+    bgElevated: getDefaultTheme().bgElevated,
+    accent: getDefaultTheme().accent,
+    accentHover: getDefaultTheme().accentHover,
+    textPrimary: getDefaultTheme().textPrimary,
+    textSecondary: getDefaultTheme().textSecondary,
+    textMuted: getDefaultTheme().textMuted,
+    borderSubtle: getDefaultTheme().borderSubtle,
+    isLight: getDefaultTheme().isLight,
+  };
+  const [themeEnabled, setThemeEnabled] = useState<boolean>(Boolean(existingTheme?.enabled));
+  const [useServerColors, setUseServerColors] = useState<boolean>(Boolean(existingTheme?.colors));
+  const [serverColors, setServerColors] = useState<ServerThemeColors>(
+    existingTheme?.colors || fallbackThemeColors
+  );
+  const [serverBgId, setServerBgId] = useState<string | null>(
+    existingTheme?.backgroundId || null
+  );
+  const [serverBgMimeType, setServerBgMimeType] = useState<string | null>(
+    existingTheme?.backgroundMimeType || null
+  );
+  const [serverBgPreviewUrl, setServerBgPreviewUrl] = useState<string | null>(null);
+  const [serverBgDim, setServerBgDim] = useState<number>(existingTheme?.backgroundDim ?? 0.45);
+  const [serverBgBlur, setServerBgBlur] = useState<number>(existingTheme?.backgroundBlur ?? 0);
+  const [serverPanelOpacity, setServerPanelOpacity] = useState<number>(
+    existingTheme?.panelOpacity ?? 0.78
+  );
+  const [uploadingServerBg, setUploadingServerBg] = useState(false);
+
   // New role state
   const [newRoleName, setNewRoleName] = useState('');
   const [newRoleColor, setNewRoleColor] = useState('#22A7E0');
@@ -1402,6 +1451,7 @@ export function ServerSettingsModal({
   const [error, setError] = useState<string | null>(null);
 
   const srvIconInputRef = useRef<HTMLInputElement | null>(null);
+  const srvBgInputRef = useRef<HTMLInputElement | null>(null);
   const roleIconInputRef = useRef<HTMLInputElement | null>(null);
   const newRoleIconInputRef = useRef<HTMLInputElement | null>(null);
   const reactionFileInputRef = useRef<HTMLInputElement | null>(null);
@@ -1476,6 +1526,104 @@ export function ServerSettingsModal({
         });
     }
   }, [tab, server.id, token, permissions.viewAuditLog, permissions.createInvites, permissions.banMembers]);
+
+  useEffect(() => {
+    let cancelled = false;
+    if (!serverBgId) {
+      setServerBgPreviewUrl(null);
+      return;
+    }
+    getOrFetchServerBackgroundUrl(serverBgId, token)
+      .then((url) => {
+        if (!cancelled) setServerBgPreviewUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setServerBgPreviewUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [serverBgId, token]);
+
+  async function handleUploadServerBackground(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingServerBg(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const uploaded = await uploadServerBackground(server.id, file, token);
+      setServerBgId(uploaded.id);
+      setServerBgMimeType(uploaded.mimeType);
+      setThemeEnabled(true);
+      const nextConfig: ServerThemeConfig = {
+        enabled: true,
+        colors: useServerColors ? serverColors : null,
+        backgroundId: uploaded.id,
+        backgroundMimeType: uploaded.mimeType,
+        backgroundDim: serverBgDim,
+        backgroundBlur: serverBgBlur,
+        panelOpacity: serverPanelOpacity,
+      };
+      await updateServerTheme(server.id, nextConfig, token);
+      onRefresh();
+      setNotice(
+        `Uploaded server background (${getBackgroundMediaKind(uploaded.mimeType)}, ${formatBytesClient(uploaded.fileSize)}) and applied live.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to upload server background.');
+    } finally {
+      setUploadingServerBg(false);
+      if (srvBgInputRef.current) srvBgInputRef.current.value = '';
+    }
+  }
+
+  async function handleRemoveServerBackground() {
+    setUploadingServerBg(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await deleteServerBackground(server.id, token);
+      setServerBgId(null);
+      setServerBgMimeType(null);
+      setServerBgPreviewUrl(null);
+      onRefresh();
+      setNotice('Removed server background from NAS storage.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove server background.');
+    } finally {
+      setUploadingServerBg(false);
+    }
+  }
+
+  async function handleSaveServerTheme(e: React.FormEvent) {
+    e.preventDefault();
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const payload: ServerThemeConfig = {
+        enabled: themeEnabled,
+        colors: useServerColors ? serverColors : null,
+        backgroundId: serverBgId,
+        backgroundMimeType: serverBgMimeType,
+        backgroundDim: serverBgDim,
+        backgroundBlur: serverBgBlur,
+        panelOpacity: serverPanelOpacity,
+      };
+      await updateServerTheme(server.id, payload, token);
+      onRefresh();
+      setNotice(
+        themeEnabled
+          ? 'Server theme saved and broadcast live to all connected members.'
+          : 'Custom server theme disabled — members will see their own personal theme.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save server theme.');
+    } finally {
+      setBusy(false);
+    }
+  }
 
   async function handleSaveServerProfile(e: React.FormEvent) {
     e.preventDefault();
@@ -2023,6 +2171,13 @@ export function ServerSettingsModal({
       visible: permissions.manageServer,
     },
     {
+      id: 'theme',
+      label: 'Theme & Background',
+      subtitle: 'Server-wide color palette and custom image, GIF, or looping video backdrop',
+      Icon: Palette,
+      visible: permissions.manageServer,
+    },
+    {
       id: 'retention',
       label: 'Auto-Delete',
       subtitle: 'Per-channel automatic message & file expiration rules',
@@ -2346,6 +2501,321 @@ export function ServerSettingsModal({
                   className="px-4 py-2 rounded-lg bg-[var(--rn-accent)] hover:bg-[var(--rn-accent-hover)] text-xs font-medium text-white"
                 >
                   {busy ? 'Saving...' : 'Save Server Profile'}
+                </button>
+              </div>
+            </form>
+          )}
+
+          {/* SERVER THEME & BACKGROUND */}
+          {tab === 'theme' && permissions.manageServer && (
+            <form onSubmit={handleSaveServerTheme} className="space-y-5 max-w-2xl">
+              <label className="flex items-start justify-between gap-3 p-4 rounded-xl bg-[var(--rn-bg-main)] border border-[var(--rn-border)] cursor-pointer">
+                <div className="min-w-0">
+                  <span className="flex items-center gap-2 text-sm font-semibold text-[var(--rn-text-primary)]">
+                    <Palette className="w-4 h-4 text-[var(--rn-accent)] shrink-0" />
+                    <span>Enable Custom Server Theme</span>
+                  </span>
+                  <p className="text-xs text-[var(--rn-text-muted)] mt-1 leading-relaxed">
+                    Apply a custom color scheme and/or background to everyone viewing{' '}
+                    <span className="text-[var(--rn-text-primary)] font-medium">{server.name}</span>.
+                    Members can opt out in their own Appearance settings at any time.
+                  </p>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={themeEnabled}
+                  onChange={(e) => setThemeEnabled(e.target.checked)}
+                  aria-label="Enable custom server theme"
+                  className="mt-1 rounded shrink-0 accent-[var(--rn-accent)]"
+                />
+              </label>
+
+              {/* Server Background Upload */}
+              <div className="p-4 rounded-xl bg-[var(--rn-bg-main)] border border-[var(--rn-border)] space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div>
+                    <h3 className="text-xs font-semibold text-[var(--rn-text-primary)] flex items-center gap-2">
+                      {getBackgroundMediaKind(serverBgMimeType) === 'video' ? (
+                        <Film className="w-4 h-4 text-[var(--rn-accent)]" />
+                      ) : (
+                        <ImageIcon className="w-4 h-4 text-[var(--rn-accent)]" />
+                      )}
+                      <span>Server Background Wallpaper</span>
+                    </h3>
+                    <p className="text-[11px] text-[var(--rn-text-muted)] mt-0.5">
+                      PNG, JPG, WebP, animated GIF, or silent looping MP4 / WebM up to{' '}
+                      {formatBytesClient(SERVER_BACKGROUND_MAX_BYTES)} stored on your NAS.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <input
+                      ref={srvBgInputRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/webp,image/gif,image/avif,video/mp4,video/webm"
+                      onChange={(e) => void handleUploadServerBackground(e)}
+                      aria-label="Upload server background image, GIF, or looping video"
+                      className="hidden"
+                    />
+                    <button
+                      type="button"
+                      disabled={uploadingServerBg}
+                      onClick={() => srvBgInputRef.current?.click()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--rn-accent)] hover:bg-[var(--rn-accent-hover)] text-xs font-medium text-white whitespace-nowrap disabled:opacity-60"
+                    >
+                      <Upload className="w-3.5 h-3.5" />
+                      <span>
+                        {uploadingServerBg
+                          ? 'Uploading...'
+                          : serverBgId
+                            ? 'Replace Background'
+                            : 'Upload Background'}
+                      </span>
+                    </button>
+                    {serverBgId && (
+                      <button
+                        type="button"
+                        disabled={uploadingServerBg}
+                        onClick={() => void handleRemoveServerBackground()}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#DC2626]/12 hover:bg-[#DC2626]/20 text-xs font-medium text-[#EF4444] whitespace-nowrap"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                        <span>Remove</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {serverBgPreviewUrl && (
+                  <div className="relative h-36 w-full rounded-lg overflow-hidden border border-[var(--rn-border)]">
+                    {getBackgroundMediaKind(serverBgMimeType) === 'video' ? (
+                      <video
+                        src={serverBgPreviewUrl}
+                        autoPlay
+                        loop
+                        muted
+                        playsInline
+                        className="w-full h-full object-cover"
+                        style={{
+                          filter: serverBgBlur > 0 ? `blur(${serverBgBlur}px)` : undefined,
+                          transform: serverBgBlur > 0 ? 'scale(1.06)' : undefined,
+                        }}
+                      />
+                    ) : (
+                      <img
+                        src={serverBgPreviewUrl}
+                        alt={`${server.name} background preview`}
+                        className="w-full h-full object-cover"
+                        style={{
+                          filter: serverBgBlur > 0 ? `blur(${serverBgBlur}px)` : undefined,
+                          transform: serverBgBlur > 0 ? 'scale(1.06)' : undefined,
+                        }}
+                      />
+                    )}
+                    <div
+                      className="absolute inset-0 flex items-center justify-center p-4"
+                      style={{
+                        backgroundColor: (useServerColors ? serverColors.isLight : false)
+                          ? `rgba(255, 255, 255, ${serverBgDim})`
+                          : `rgba(5, 8, 14, ${serverBgDim})`,
+                      }}
+                    >
+                      <div
+                        className="px-3.5 py-2 rounded-lg border text-xs"
+                        style={{
+                          backgroundColor: useServerColors
+                            ? `${serverColors.bgSurface}cc`
+                            : 'rgba(20, 25, 34, 0.8)',
+                          borderColor: useServerColors
+                            ? serverColors.borderSubtle
+                            : 'rgba(255,255,255,0.12)',
+                          color: useServerColors ? serverColors.textPrimary : '#E6EDF3',
+                        }}
+                      >
+                        <span className="font-semibold">#{server.channels[0]?.name || 'general'}</span>
+                        <span className="opacity-75"> · Live server backdrop preview</span>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div className="p-2.5 rounded-lg bg-[var(--rn-bg-surface)] border border-[var(--rn-border)]">
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <label htmlFor="srv-bg-dim" className="text-[var(--rn-text-secondary)]">
+                        Backdrop Dim
+                      </label>
+                      <span className="font-mono text-[11px] text-[var(--rn-text-primary)] tabular-nums">
+                        {Math.round(serverBgDim * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      id="srv-bg-dim"
+                      type="range"
+                      min={0}
+                      max={90}
+                      step={2}
+                      value={Math.round(serverBgDim * 100)}
+                      onChange={(e) => setServerBgDim(Number(e.target.value) / 100)}
+                      className="w-full accent-[var(--rn-accent)]"
+                    />
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[var(--rn-bg-surface)] border border-[var(--rn-border)]">
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <label htmlFor="srv-bg-blur" className="text-[var(--rn-text-secondary)]">
+                        Backdrop Blur
+                      </label>
+                      <span className="font-mono text-[11px] text-[var(--rn-text-primary)] tabular-nums">
+                        {serverBgBlur}px
+                      </span>
+                    </div>
+                    <input
+                      id="srv-bg-blur"
+                      type="range"
+                      min={0}
+                      max={24}
+                      step={1}
+                      value={serverBgBlur}
+                      onChange={(e) => setServerBgBlur(Number(e.target.value))}
+                      className="w-full accent-[var(--rn-accent)]"
+                    />
+                  </div>
+                  <div className="p-2.5 rounded-lg bg-[var(--rn-bg-surface)] border border-[var(--rn-border)]">
+                    <div className="flex items-center justify-between text-xs mb-1">
+                      <label htmlFor="srv-panel-op" className="text-[var(--rn-text-secondary)]">
+                        Panel Opacity
+                      </label>
+                      <span className="font-mono text-[11px] text-[var(--rn-text-primary)] tabular-nums">
+                        {Math.round(serverPanelOpacity * 100)}%
+                      </span>
+                    </div>
+                    <input
+                      id="srv-panel-op"
+                      type="range"
+                      min={40}
+                      max={100}
+                      step={2}
+                      value={Math.round(serverPanelOpacity * 100)}
+                      onChange={(e) => setServerPanelOpacity(Number(e.target.value) / 100)}
+                      className="w-full accent-[var(--rn-accent)]"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Server Color Palette */}
+              <div className="p-4 rounded-xl bg-[var(--rn-bg-main)] border border-[var(--rn-border)] space-y-4">
+                <label className="flex items-center justify-between gap-3 cursor-pointer">
+                  <div>
+                    <span className="text-xs font-semibold text-[var(--rn-text-primary)]">
+                      Customize Server Color Palette
+                    </span>
+                    <p className="text-[11px] text-[var(--rn-text-muted)] mt-0.5">
+                      Leave unchecked if you only want a server background over each member&apos;s own colors.
+                    </p>
+                  </div>
+                  <input
+                    type="checkbox"
+                    checked={useServerColors}
+                    onChange={(e) => setUseServerColors(e.target.checked)}
+                    aria-label="Customize server color palette"
+                    className="rounded shrink-0 accent-[var(--rn-accent)]"
+                  />
+                </label>
+
+                {useServerColors && (
+                  <>
+                    <div>
+                      <p className="text-[11px] font-medium text-[var(--rn-text-secondary)] mb-2">
+                        Quick-start from a preset
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {THEME_PRESETS.map((preset) => {
+                          const isSelected =
+                            serverColors.accent.toLowerCase() === preset.accent.toLowerCase() &&
+                            serverColors.bgMain.toLowerCase() === preset.bgMain.toLowerCase();
+                          return (
+                            <button
+                              key={preset.id}
+                              type="button"
+                              aria-pressed={isSelected}
+                              onClick={() => {
+                                setServerColors({
+                                  bgMain: preset.bgMain,
+                                  bgSidebar: preset.bgSidebar,
+                                  bgRail: preset.bgRail,
+                                  bgSurface: preset.bgSurface,
+                                  bgElevated: preset.bgElevated,
+                                  accent: preset.accent,
+                                  accentHover: preset.accentHover,
+                                  textPrimary: preset.textPrimary,
+                                  textSecondary: preset.textSecondary,
+                                  textMuted: preset.textMuted,
+                                  borderSubtle: preset.borderSubtle,
+                                  isLight: preset.isLight,
+                                });
+                                setThemeEnabled(true);
+                              }}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] text-[var(--rn-text-primary)] transition-colors ${
+                                isSelected
+                                  ? 'border-[var(--rn-accent)] bg-[var(--rn-accent)]/15 font-medium'
+                                  : 'border-[var(--rn-border)] bg-[var(--rn-bg-surface)] hover:border-[var(--rn-accent)]'
+                              }`}
+                            >
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0 border border-white/20"
+                                style={{ backgroundColor: preset.accent }}
+                              />
+                              <span>{preset.name}</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5">
+                      {(
+                        [
+                          { key: 'accent', label: 'Accent' },
+                          { key: 'bgMain', label: 'Main Canvas' },
+                          { key: 'bgSidebar', label: 'Sidebar' },
+                          { key: 'bgRail', label: 'Server Rail' },
+                          { key: 'bgSurface', label: 'Cards & Inputs' },
+                          { key: 'textPrimary', label: 'Primary Text' },
+                        ] as const
+                      ).map((item) => (
+                        <label
+                          key={item.key}
+                          className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] text-xs text-[var(--rn-text-secondary)] cursor-pointer"
+                        >
+                          <span>{item.label}</span>
+                          <input
+                            type="color"
+                            aria-label={`Server ${item.label} color`}
+                            value={String(serverColors[item.key])}
+                            onChange={(e) =>
+                              setServerColors((prev) => ({
+                                ...prev,
+                                [item.key]: e.target.value,
+                                ...(item.key === 'accent' ? { accentHover: e.target.value } : {}),
+                              }))
+                            }
+                            className="w-7 h-6 rounded cursor-pointer bg-transparent border-0"
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              <div className="flex justify-end gap-2">
+                <button
+                  type="submit"
+                  disabled={busy || uploadingServerBg}
+                  data-testid="save-server-theme-btn"
+                  className="px-4 py-2 rounded-lg bg-[var(--rn-accent)] hover:bg-[var(--rn-accent-hover)] text-xs font-medium text-white disabled:opacity-60"
+                >
+                  {busy ? 'Saving...' : 'Save Server Theme'}
                 </button>
               </div>
             </form>

@@ -39,10 +39,24 @@ import {
 } from './client/notifications';
 import {
   applyClientTheme,
+  loadAppearancePrefs,
   loadClientTheme,
+  saveAppearancePrefs,
   saveClientTheme,
+  type ClientAppearancePrefs,
   type ClientColorScheme,
 } from './client/theme';
+import {
+  resolveEffectiveAppearance,
+  type ResolvedWorkspaceAppearance,
+} from './shared/appearance';
+import {
+  clearLocalWallpaperRecord,
+  clearServerBackgroundUrlCache,
+  getOrFetchServerBackgroundUrl,
+  loadLocalWallpaperRecord,
+  saveLocalWallpaperFile,
+} from './client/wallpaperStore';
 import {
   loadVoiceAudioSettings,
   saveVoiceAudioSettings,
@@ -67,8 +81,14 @@ import { AdminDashboard } from './components/AdminDashboard';
 import { DesktopUpdateBanner } from './components/DesktopUpdateBanner';
 
 export default function App() {
-  // Client-based color scheme stored in localStorage
+  // Client-based color scheme & appearance preferences stored locally on this PC
   const [theme, setTheme] = useState<ClientColorScheme>(() => loadClientTheme());
+  const [appearancePrefs, setAppearancePrefs] = useState<ClientAppearancePrefs>(() =>
+    loadAppearancePrefs()
+  );
+  const [localWallpaperUrl, setLocalWallpaperUrl] = useState<string | null>(null);
+  const [serverBackgroundUrl, setServerBackgroundUrl] = useState<string | null>(null);
+  const localWallpaperUrlRef = useRef<string | null>(null);
 
   // Auth session token (persisted via authSession helper so reloads & app restarts stay signed in)
   const [token, setToken] = useState<string | null>(null);
@@ -250,14 +270,166 @@ export default function App() {
     };
   }, []);
 
-  // Apply client theme on boot and whenever updated
+  const activeServerSummary =
+    servers.find((s) => s.id === activeServerId) || null;
+  const effectiveAppearance: ResolvedWorkspaceAppearance = resolveEffectiveAppearance(
+    theme,
+    appearancePrefs,
+    activeServerSummary?.themeConfig || null,
+    Boolean(token && user && view === 'chat' && navMode === 'servers')
+  );
+  const activeWallpaperUrl =
+    effectiveAppearance.wallpaperSource === 'server'
+      ? serverBackgroundUrl
+      : effectiveAppearance.wallpaperSource === 'local'
+        ? localWallpaperUrl
+        : null;
+
+  // Load any saved local PC wallpaper (image/GIF/video) from IndexedDB on boot
   useEffect(() => {
-    applyClientTheme(theme);
-  }, [theme]);
+    let cancelled = false;
+    loadLocalWallpaperRecord()
+      .then((rec) => {
+        if (cancelled) return;
+        if (rec) {
+          const url = URL.createObjectURL(rec.blob);
+          if (localWallpaperUrlRef.current) {
+            URL.revokeObjectURL(localWallpaperUrlRef.current);
+          }
+          localWallpaperUrlRef.current = url;
+          setLocalWallpaperUrl(url);
+          setAppearancePrefs((prev) => {
+            if (
+              prev.hasLocalWallpaper &&
+              prev.localWallpaperKind === rec.kind &&
+              prev.localWallpaperName === rec.name
+            ) {
+              return prev;
+            }
+            const next: ClientAppearancePrefs = {
+              ...prev,
+              hasLocalWallpaper: true,
+              localWallpaperKind: rec.kind,
+              localWallpaperName: rec.name,
+            };
+            saveAppearancePrefs(next);
+            return next;
+          });
+        } else {
+          setLocalWallpaperUrl(null);
+          setAppearancePrefs((prev) => {
+            if (!prev.hasLocalWallpaper) return prev;
+            const next: ClientAppearancePrefs = {
+              ...prev,
+              hasLocalWallpaper: false,
+              localWallpaperKind: null,
+              localWallpaperName: null,
+            };
+            saveAppearancePrefs(next);
+            return next;
+          });
+        }
+      })
+      .catch(() => {
+        // Ignore IndexedDB unavailability
+      });
+    return () => {
+      cancelled = true;
+      if (localWallpaperUrlRef.current) {
+        URL.revokeObjectURL(localWallpaperUrlRef.current);
+        localWallpaperUrlRef.current = null;
+      }
+    };
+  }, []);
+
+  // Fetch authenticated server background Blob URL when viewing a themed server
+  useEffect(() => {
+    let cancelled = false;
+    if (
+      !token ||
+      effectiveAppearance.wallpaperSource !== 'server' ||
+      !effectiveAppearance.serverBackgroundId
+    ) {
+      setServerBackgroundUrl(null);
+      return;
+    }
+    getOrFetchServerBackgroundUrl(effectiveAppearance.serverBackgroundId, token)
+      .then((url) => {
+        if (!cancelled) setServerBackgroundUrl(url);
+      })
+      .catch(() => {
+        if (!cancelled) setServerBackgroundUrl(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [token, effectiveAppearance.wallpaperSource, effectiveAppearance.serverBackgroundId]);
+
+  // Apply effective theme colors, frosted glass panel variables, and corner radius
+  useEffect(() => {
+    const showWallpaper = Boolean(token && user && view === 'chat' && activeWallpaperUrl);
+    applyClientTheme(effectiveAppearance.colors, {
+      hasWallpaper: showWallpaper,
+      panelOpacity: effectiveAppearance.panelOpacity,
+      cornerRadiusPx: effectiveAppearance.cornerRadiusPx,
+    });
+  }, [
+    token,
+    user,
+    view,
+    activeWallpaperUrl,
+    effectiveAppearance.colors,
+    effectiveAppearance.panelOpacity,
+    effectiveAppearance.cornerRadiusPx,
+  ]);
 
   const handleThemeChange = useCallback((next: ClientColorScheme) => {
     setTheme(next);
     saveClientTheme(next);
+  }, []);
+
+  const handleAppearancePrefsChange = useCallback((next: ClientAppearancePrefs) => {
+    setAppearancePrefs(next);
+    saveAppearancePrefs(next);
+  }, []);
+
+  const handleUploadLocalWallpaper = useCallback(async (file: File) => {
+    const saved = await saveLocalWallpaperFile(file);
+    const url = URL.createObjectURL(saved.blob);
+    if (localWallpaperUrlRef.current) {
+      URL.revokeObjectURL(localWallpaperUrlRef.current);
+    }
+    localWallpaperUrlRef.current = url;
+    setLocalWallpaperUrl(url);
+    setAppearancePrefs((prev) => {
+      const next: ClientAppearancePrefs = {
+        ...prev,
+        hasLocalWallpaper: true,
+        localWallpaperKind: saved.kind,
+        localWallpaperName: saved.name,
+      };
+      saveAppearancePrefs(next);
+      return next;
+    });
+  }, []);
+
+  const handleClearLocalWallpaper = useCallback(async () => {
+    await clearLocalWallpaperRecord();
+    if (localWallpaperUrlRef.current) {
+      URL.revokeObjectURL(localWallpaperUrlRef.current);
+      localWallpaperUrlRef.current = null;
+    }
+    setLocalWallpaperUrl(null);
+    setAppearancePrefs((prev) => {
+      const next: ClientAppearancePrefs = {
+        ...prev,
+        hasLocalWallpaper: false,
+        localWallpaperKind: null,
+        localWallpaperName: null,
+      };
+      saveAppearancePrefs(next);
+      return next;
+    });
   }, []);
 
   // Initial auth status check + automatic session restoration across refreshes & app restarts
@@ -1910,6 +2082,8 @@ export default function App() {
     }
     clearStoredSessionToken();
     clearMediaCache();
+    clearServerBackgroundUrlCache();
+    setServerBackgroundUrl(null);
     serversRef.current = [];
     activeServerRef.current = null;
     activeChannelRef.current = null;
@@ -1995,6 +2169,13 @@ export default function App() {
         activeSessions={activeSessions}
         theme={theme}
         onThemeChange={handleThemeChange}
+        appearancePrefs={appearancePrefs}
+        onAppearancePrefsChange={handleAppearancePrefsChange}
+        localWallpaperPreviewUrl={localWallpaperUrl}
+        onUploadLocalWallpaper={handleUploadLocalWallpaper}
+        onClearLocalWallpaper={handleClearLocalWallpaper}
+        effectiveAppearance={effectiveAppearance}
+        activeWallpaperUrl={activeWallpaperUrl}
         navMode={navMode}
         onSelectNavMode={handleSelectNavMode}
         servers={servers}

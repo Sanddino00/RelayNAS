@@ -117,7 +117,8 @@ import {
   openRustAppDirectory,
   openRustConfigLocation,
 } from '../client/desktopBridge';
-import type { ClientColorScheme } from '../client/theme';
+import type { ClientAppearancePrefs, ClientColorScheme } from '../client/theme';
+import type { ResolvedWorkspaceAppearance } from '../shared/appearance';
 import type { MicStatus, PeerDiagnostics, VoiceAudioSettings } from '../client/voiceEngine';
 import type { ScreenSharePreset } from '../shared/screenShare';
 import { groupChannelsByCategory } from '../server/forumHelpers';
@@ -134,6 +135,7 @@ import { MediaLightbox } from './MediaLightbox';
 import { CreatePollModal, PollCard } from './PollCard';
 import { DesktopAppModal } from './DesktopAppModal';
 import { AccountModal } from './AccountModal';
+import { WallpaperBackdrop } from './WallpaperBackdrop';
 import {
   CategoryModal,
   CreateChannelModal,
@@ -199,6 +201,13 @@ interface ChatWorkspaceProps {
   activeSessions: number;
   theme: ClientColorScheme;
   onThemeChange: (next: ClientColorScheme) => void;
+  appearancePrefs: ClientAppearancePrefs;
+  onAppearancePrefsChange: (next: ClientAppearancePrefs) => void;
+  localWallpaperPreviewUrl: string | null;
+  onUploadLocalWallpaper: (file: File) => Promise<void>;
+  onClearLocalWallpaper: () => Promise<void>;
+  effectiveAppearance: ResolvedWorkspaceAppearance;
+  activeWallpaperUrl: string | null;
   navMode: 'servers' | 'dms';
   onSelectNavMode: (mode: 'servers' | 'dms') => void;
   servers: ServerSummary[];
@@ -427,6 +436,13 @@ export function ChatWorkspace({
   activeSessions,
   theme,
   onThemeChange,
+  appearancePrefs,
+  onAppearancePrefsChange,
+  localWallpaperPreviewUrl,
+  onUploadLocalWallpaper,
+  onClearLocalWallpaper,
+  effectiveAppearance,
+  activeWallpaperUrl,
   navMode,
   onSelectNavMode,
   servers,
@@ -1640,8 +1656,22 @@ export function ChatWorkspace({
     );
   }
 
+  const messageLayout = effectiveAppearance.messageLayout;
+
   return (
-    <div className="h-screen w-full flex bg-[var(--rn-bg-main)] text-[var(--rn-text-primary)] overflow-hidden">
+    <div
+      data-message-layout={messageLayout}
+      className="relative h-screen w-full flex bg-[var(--rn-bg-main)] text-[var(--rn-text-primary)] overflow-hidden"
+    >
+      <WallpaperBackdrop
+        url={activeWallpaperUrl}
+        kind={effectiveAppearance.wallpaperKind}
+        dim={effectiveAppearance.backgroundDim}
+        blurPx={effectiveAppearance.backgroundBlur}
+        isLight={Boolean(effectiveAppearance.colors.isLight)}
+        pauseVideoWhenUnfocused={effectiveAppearance.pauseVideoWhenUnfocused}
+      />
+
       {/* Mobile drawer backdrop */}
       {mobileNavOpen && (
         <div
@@ -1652,14 +1682,14 @@ export function ChatWorkspace({
 
       {/* Left Server Rail + Sidebar */}
       <div
-        className={`fixed md:static inset-y-0 left-0 z-40 flex transition-transform duration-200 ${
+        className={`fixed md:relative inset-y-0 left-0 z-40 md:z-10 flex transition-transform duration-200 ${
           mobileNavOpen ? 'translate-x-0' : '-translate-x-full md:translate-x-0'
         }`}
       >
         {/* Server & DM Rail (64px) */}
         <nav
           aria-label="Direct Messages and Servers"
-          className="w-16 bg-[var(--rn-bg-rail)] border-r border-[var(--rn-border)] flex flex-col items-center py-3 gap-2 shrink-0"
+          className="w-16 rn-panel-rail border-r border-[var(--rn-border)] flex flex-col items-center py-3 gap-2 shrink-0"
         >
           {/* Direct Messages Home Button */}
           <button
@@ -1671,7 +1701,7 @@ export function ChatWorkspace({
             title="RelayNAS — Direct Messages"
             aria-label="Direct Messages"
             aria-current={navMode === 'dms' ? 'page' : undefined}
-            className={`relative w-11 h-11 rounded-xl flex items-center justify-center transition-all ${
+            className={`relative w-11 h-11 rn-radius-lg flex items-center justify-center transition-all ${
               navMode === 'dms'
                 ? 'ring-2 ring-[var(--rn-accent)] ring-offset-2 ring-offset-[var(--rn-bg-rail)]'
                 : 'ring-1 ring-[var(--rn-border)] opacity-90 hover:opacity-100 hover:ring-[var(--rn-accent)]/60'
@@ -1680,7 +1710,7 @@ export function ChatWorkspace({
             <img
               src="/icons/icon-192.png"
               alt="RelayNAS"
-              className="w-full h-full object-cover rounded-xl"
+              className="w-full h-full object-cover rn-radius-lg"
             />
             {totalUnreadDms > 0 && (
               <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#EF4444] text-white text-[10px] font-bold font-mono flex items-center justify-center ring-2 ring-[var(--rn-bg-rail)]">
@@ -1714,20 +1744,20 @@ export function ChatWorkspace({
                   title={srv.name}
                   aria-label={`Select server ${srv.name}`}
                   aria-current={isActive ? 'page' : undefined}
-                  className={`relative w-11 h-11 rounded-xl flex items-center justify-center text-xs font-semibold tracking-wide transition-colors ${
+                  className={`relative w-11 h-11 rn-radius-lg flex items-center justify-center text-xs font-semibold tracking-wide transition-colors ${
                     isActive
                       ? 'ring-2 ring-[var(--rn-accent)] bg-[var(--rn-accent)] text-white'
                       : 'bg-[var(--rn-bg-surface)] text-[var(--rn-text-secondary)] hover:bg-[var(--rn-bg-elevated)]'
                   }`}
                 >
-                  <span className="w-11 h-11 rounded-xl overflow-hidden flex items-center justify-center">
+                  <span className="w-11 h-11 rn-radius-lg overflow-hidden flex items-center justify-center">
                     {srv.iconId ? (
                       <CustomIconImg
                         iconId={srv.iconId}
                         token={token}
                         alt={srv.name}
                         fallbackText={srv.iconText}
-                        className="w-11 h-11 rounded-xl text-xs"
+                        className="w-11 h-11 rn-radius-lg text-xs"
                       />
                     ) : (
                       srv.iconText
@@ -1752,7 +1782,7 @@ export function ChatWorkspace({
               onClick={() => setShowJoinServer(true)}
               title="Join server with invite code"
               aria-label="Join server with invite code"
-              className="w-11 h-11 rounded-xl bg-[var(--rn-bg-surface)] hover:bg-[var(--rn-bg-elevated)] text-[var(--rn-text-muted)] hover:text-[var(--rn-text-primary)] flex items-center justify-center transition-colors shrink-0"
+              className="w-11 h-11 rn-radius-lg bg-[var(--rn-bg-surface)] hover:bg-[var(--rn-bg-elevated)] text-[var(--rn-text-muted)] hover:text-[var(--rn-text-primary)] flex items-center justify-center transition-colors shrink-0"
             >
               <Compass className="w-4 h-4" />
             </button>
@@ -1768,7 +1798,7 @@ export function ChatWorkspace({
                     : 'Create new server (User+)'
                 }
                 aria-label="Create new server"
-                className="w-11 h-11 rounded-xl bg-[var(--rn-bg-surface)] hover:bg-[var(--rn-accent)]/20 border border-dashed border-[var(--rn-border)] hover:border-[var(--rn-accent)] text-[var(--rn-accent)] flex items-center justify-center transition-colors shrink-0"
+                className="w-11 h-11 rn-radius-lg bg-[var(--rn-bg-surface)] hover:bg-[var(--rn-accent)]/20 border border-dashed border-[var(--rn-border)] hover:border-[var(--rn-accent)] text-[var(--rn-accent)] flex items-center justify-center transition-colors shrink-0"
               >
                 <Plus className="w-4 h-4" />
               </button>
@@ -1784,7 +1814,7 @@ export function ChatWorkspace({
             }}
             title="Get RelayNAS Native Desktop App (Windows, macOS, Linux)"
             aria-label="Download native desktop app"
-            className="w-11 h-11 rounded-xl bg-[var(--rn-bg-surface)] hover:bg-[var(--rn-bg-elevated)] border border-[var(--rn-border)] text-[var(--rn-text-secondary)] hover:text-[var(--rn-text-primary)] flex items-center justify-center transition-colors shrink-0"
+            className="w-11 h-11 rn-radius-lg bg-[var(--rn-bg-surface)] hover:bg-[var(--rn-bg-elevated)] border border-[var(--rn-border)] text-[var(--rn-text-secondary)] hover:text-[var(--rn-text-primary)] flex items-center justify-center transition-colors shrink-0"
           >
             <Monitor className="w-4 h-4" />
           </button>
@@ -1796,7 +1826,7 @@ export function ChatWorkspace({
               onClick={onOpenAdmin}
               title="Switch to TrueNAS Admin Console"
               aria-label="Switch to Admin Console"
-              className="w-11 h-11 rounded-xl bg-[var(--rn-bg-elevated)] hover:bg-[var(--rn-accent)] border border-[var(--rn-accent)]/40 text-[var(--rn-accent)] hover:text-white flex items-center justify-center transition-colors shrink-0"
+              className="w-11 h-11 rn-radius-lg bg-[var(--rn-bg-elevated)] hover:bg-[var(--rn-accent)] border border-[var(--rn-accent)]/40 text-[var(--rn-accent)] hover:text-white flex items-center justify-center transition-colors shrink-0"
             >
               <SlidersHorizontal className="w-4 h-4" />
             </button>
@@ -1804,7 +1834,7 @@ export function ChatWorkspace({
         </nav>
 
         {/* Secondary Sidebar: Either DM Threads OR Server Channels */}
-        <aside className="w-62 bg-[var(--rn-bg-sidebar)] border-r border-[var(--rn-border)] flex flex-col shrink-0">
+        <aside className="w-62 rn-panel-sidebar border-r border-[var(--rn-border)] flex flex-col shrink-0">
           {navMode === 'dms' ? (
             <>
               <div className="h-14 px-4 flex items-center justify-between border-b border-[var(--rn-border)] shrink-0">
@@ -2528,7 +2558,7 @@ export function ChatWorkspace({
           })()}
 
           {/* Self-service user dock with quick Presence & Custom Status popover */}
-          <div className="relative px-3 py-3 border-t border-[var(--rn-border)] bg-[var(--rn-bg-rail)] flex items-center justify-between gap-2 shrink-0">
+          <div className="relative px-3 py-3 border-t border-[var(--rn-border)] rn-panel-rail flex items-center justify-between gap-2 shrink-0">
             {showPresenceMenu && (
               <div
                 role="dialog"
@@ -2752,9 +2782,9 @@ export function ChatWorkspace({
       </div>
 
       {/* Main Chat Column */}
-      <main className="flex-1 flex flex-col min-w-0 bg-[var(--rn-bg-main)]">
+      <main className="relative z-10 flex-1 flex flex-col min-w-0 rn-panel-main">
         {/* Top Header */}
-        <header className="h-14 px-4 sm:px-6 border-b border-[var(--rn-border)] flex items-center justify-between gap-4 shrink-0">
+        <header className="h-14 px-4 sm:px-6 border-b border-[var(--rn-border)] rn-panel-surface flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -3365,7 +3395,15 @@ export function ChatWorkspace({
                   </p>
                 </div>
               )}
-              <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5 space-y-5">
+              <div
+                className={`flex-1 overflow-y-auto px-4 sm:px-6 py-5 ${
+                  messageLayout === 'compact'
+                    ? 'space-y-1.5'
+                    : messageLayout === 'glass'
+                      ? 'space-y-2.5'
+                      : 'space-y-5'
+                }`}
+              >
               {navMode === 'dms' ? (
                 !activeDmThread ? (
                   <div className="py-12 max-w-md">
@@ -3468,7 +3506,13 @@ export function ChatWorkspace({
                             canDelete,
                           });
                         }}
-                        className={`group flex items-start gap-3.5 hover:bg-[var(--rn-hover)] -mx-2 px-2 py-1.5 rounded-lg transition-colors ${
+                        className={`group flex items-start transition-colors rn-radius ${
+                          messageLayout === 'glass'
+                            ? 'gap-3.5 rn-msg-glass px-3.5 py-2.5 shadow-xs'
+                            : messageLayout === 'compact'
+                              ? 'gap-2 hover:bg-[var(--rn-hover)] -mx-2 px-2 py-0.5'
+                              : 'gap-3.5 hover:bg-[var(--rn-hover)] -mx-2 px-2 py-1.5'
+                        } ${
                           highlightedMsgId === msg.id || messageContextMenu?.messageId === msg.id
                             ? 'ring-1 ring-[var(--rn-accent)] bg-[var(--rn-accent)]/10'
                             : ''
@@ -3486,7 +3530,11 @@ export function ChatWorkspace({
                             alt={msg.authorDisplayName}
                             fallbackText={msg.authorDisplayName.slice(0, 2).toUpperCase()}
                             fallbackBg={msg.authorAvatarColor}
-                            className="w-9 h-9 rounded-full text-xs"
+                            className={
+                              messageLayout === 'compact'
+                                ? 'w-5 h-5 rounded-full text-[9px]'
+                                : 'w-9 h-9 rounded-full text-xs'
+                            }
                           />
                         </button>
                         <div className="flex-1 min-w-0">
@@ -3830,7 +3878,13 @@ export function ChatWorkspace({
                           canDelete,
                         });
                       }}
-                      className={`group flex items-start gap-3.5 hover:bg-[var(--rn-hover)] -mx-2 px-2 py-1.5 rounded-lg transition-colors ${
+                      className={`group flex items-start transition-colors rn-radius ${
+                        messageLayout === 'glass'
+                          ? 'gap-3.5 rn-msg-glass px-3.5 py-2.5 shadow-xs'
+                          : messageLayout === 'compact'
+                            ? 'gap-2 hover:bg-[var(--rn-hover)] -mx-2 px-2 py-0.5'
+                            : 'gap-3.5 hover:bg-[var(--rn-hover)] -mx-2 px-2 py-1.5'
+                      } ${
                         highlightedMsgId === msg.id || messageContextMenu?.messageId === msg.id
                           ? 'ring-1 ring-[var(--rn-accent)] bg-[var(--rn-accent)]/10'
                           : mentionsCurrentUser
@@ -3849,9 +3903,17 @@ export function ChatWorkspace({
                           token={token}
                           alt={msg.authorDisplayName}
                           fallbackText={msg.authorDisplayName.slice(0, 2).toUpperCase()}
-                          fallbackIcon={msg.authorIsBot ? <Bot className="w-4 h-4" /> : undefined}
+                          fallbackIcon={
+                            msg.authorIsBot ? (
+                              <Bot className={messageLayout === 'compact' ? 'w-3 h-3' : 'w-4 h-4'} />
+                            ) : undefined
+                          }
                           fallbackBg={msg.authorAvatarColor || '#22A7E0'}
-                          className="w-9 h-9 rounded-full text-xs"
+                          className={
+                            messageLayout === 'compact'
+                              ? 'w-5 h-5 rounded-full text-[9px]'
+                              : 'w-9 h-9 rounded-full text-xs'
+                          }
                         />
                       </button>
 
@@ -4398,7 +4460,7 @@ export function ChatWorkspace({
                 </div>
               )}
 
-              <div className="flex items-center gap-1.5 sm:gap-2 px-3 py-2 rounded-xl bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] focus-within:border-[var(--rn-accent)]">
+              <div className="flex items-center gap-1.5 sm:gap-2 px-3 py-2 rn-radius-lg rn-panel-surface border border-[var(--rn-border)] focus-within:border-[var(--rn-accent)]">
                 <input
                   ref={fileInputRef}
                   type="file"
@@ -4628,7 +4690,7 @@ export function ChatWorkspace({
                 className="fixed inset-0 z-30 bg-black/60 xl:hidden"
                 onClick={() => setShowMembers(false)}
               />
-              <aside className="fixed xl:static inset-y-0 right-0 z-40 flex w-64 xl:w-60 bg-[var(--rn-bg-sidebar)] border-l border-[var(--rn-border)] flex-col p-4 overflow-y-auto shrink-0">
+              <aside className="fixed xl:static inset-y-0 right-0 z-40 xl:z-10 flex w-64 xl:w-60 rn-panel-sidebar border-l border-[var(--rn-border)] flex-col p-4 overflow-y-auto shrink-0">
                 <div className="flex items-center justify-between mb-3 xl:hidden">
                   <span className="text-xs font-semibold text-[var(--rn-text-primary)]">
                     Server Members
@@ -5102,6 +5164,13 @@ export function ChatWorkspace({
           activeSessions={activeSessions}
           theme={theme}
           onThemeChange={onThemeChange}
+          appearancePrefs={appearancePrefs}
+          onAppearancePrefsChange={onAppearancePrefsChange}
+          localWallpaperPreviewUrl={localWallpaperPreviewUrl}
+          onUploadLocalWallpaper={onUploadLocalWallpaper}
+          onClearLocalWallpaper={onClearLocalWallpaper}
+          usingServerTheme={effectiveAppearance.usingServerTheme}
+          activeServerName={activeServer?.name || null}
           onClose={() => setShowAccountModal(false)}
           onUserUpdated={onUserUpdated}
         />

@@ -1,3 +1,14 @@
+import {
+  DEFAULT_APPEARANCE_PREFS,
+  DEFAULT_CORNER_RADIUS_PX,
+  hexToRgba,
+  sanitizeClientAppearancePrefs,
+  sanitizeCornerRadiusPx,
+  type ClientAppearancePrefs,
+} from '../shared/appearance';
+import type { ServerThemeColors } from '../shared/types';
+
+export type { ClientAppearancePrefs };
 export type ThemeFilterMode = 'all' | 'dark' | 'light';
 
 export interface ClientColorScheme {
@@ -260,6 +271,7 @@ export function filterThemePresets(mode: ThemeFilterMode): ClientColorScheme[] {
 }
 
 const STORAGE_KEY = 'relaynas_client_theme_v1';
+const APPEARANCE_PREFS_KEY = 'relaynas_appearance_prefs_v1';
 
 export function getDefaultTheme(): ClientColorScheme {
   return THEME_PRESETS[0];
@@ -285,11 +297,45 @@ export function saveClientTheme(theme: ClientColorScheme): void {
   } catch {
     // Ignore storage quota errors
   }
-  applyClientTheme(theme);
 }
 
-export function applyClientTheme(theme: ClientColorScheme): void {
+export function loadAppearancePrefs(): ClientAppearancePrefs {
+  try {
+    const raw = window.localStorage.getItem(APPEARANCE_PREFS_KEY);
+    if (!raw) return { ...DEFAULT_APPEARANCE_PREFS };
+    return sanitizeClientAppearancePrefs(JSON.parse(raw));
+  } catch {
+    return { ...DEFAULT_APPEARANCE_PREFS };
+  }
+}
+
+export function saveAppearancePrefs(prefs: ClientAppearancePrefs): void {
+  try {
+    window.localStorage.setItem(APPEARANCE_PREFS_KEY, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export interface ApplyThemeOptions {
+  hasWallpaper?: boolean;
+  panelOpacity?: number;
+  cornerRadiusPx?: number;
+}
+
+export function applyClientTheme(
+  theme: ServerThemeColors,
+  options: ApplyThemeOptions = {}
+): void {
   const root = document.documentElement;
+  const hasWallpaper = Boolean(options.hasWallpaper);
+  const panelOpacity = hasWallpaper
+    ? Math.max(0.4, Math.min(1, options.panelOpacity ?? 0.78))
+    : 1;
+  const radiusPx = sanitizeCornerRadiusPx(options.cornerRadiusPx ?? DEFAULT_CORNER_RADIUS_PX);
+  const radiusSm = Math.max(2, Math.round(radiusPx * 0.65));
+  const radiusLg = Math.min(24, Math.round(radiusPx * 1.35));
+
   root.style.setProperty('--rn-bg-main', theme.bgMain);
   root.style.setProperty('--rn-bg-sidebar', theme.bgSidebar);
   root.style.setProperty('--rn-bg-rail', theme.bgRail);
@@ -301,6 +347,49 @@ export function applyClientTheme(theme: ClientColorScheme): void {
   root.style.setProperty('--rn-text-secondary', theme.textSecondary);
   root.style.setProperty('--rn-text-muted', theme.textMuted);
   root.style.setProperty('--rn-border', theme.borderSubtle);
-  root.style.setProperty('--rn-hover', theme.isLight ? 'rgba(15, 23, 42, 0.05)' : 'rgba(255, 255, 255, 0.05)');
+  root.style.setProperty(
+    '--rn-hover',
+    theme.isLight ? 'rgba(15, 23, 42, 0.06)' : 'rgba(255, 255, 255, 0.06)'
+  );
   root.style.setProperty('--rn-input-bg', theme.isLight ? '#FFFFFF' : theme.bgMain);
+
+  // Corner radius scale
+  root.style.setProperty('--rn-radius', `${radiusPx}px`);
+  root.style.setProperty('--rn-radius-sm', `${radiusSm}px`);
+  root.style.setProperty('--rn-radius-lg', `${radiusLg}px`);
+
+  // Frosted-glass panel surfaces (transparent only when a wallpaper is active)
+  if (hasWallpaper) {
+    const mainAlpha = Math.max(0.28, Number((panelOpacity * 0.72).toFixed(3)));
+    const sidebarAlpha = Math.max(0.42, Number((panelOpacity * 0.88).toFixed(3)));
+    const railAlpha = Math.max(0.48, Number((panelOpacity * 0.92).toFixed(3)));
+    const surfaceAlpha = Math.max(0.46, Number((panelOpacity * 0.9).toFixed(3)));
+    root.style.setProperty('--rn-panel-main', hexToRgba(theme.bgMain, mainAlpha));
+    root.style.setProperty('--rn-panel-sidebar', hexToRgba(theme.bgSidebar, sidebarAlpha));
+    root.style.setProperty('--rn-panel-rail', hexToRgba(theme.bgRail, railAlpha));
+    root.style.setProperty('--rn-panel-surface', hexToRgba(theme.bgSurface, surfaceAlpha));
+    root.style.setProperty('--rn-panel-blur', '14px');
+  } else {
+    root.style.setProperty('--rn-panel-main', theme.bgMain);
+    root.style.setProperty('--rn-panel-sidebar', theme.bgSidebar);
+    root.style.setProperty('--rn-panel-rail', theme.bgRail);
+    root.style.setProperty('--rn-panel-surface', theme.bgSurface);
+    root.style.setProperty('--rn-panel-blur', '0px');
+  }
+
+  // Frosted-glass message bubble surface (works both with and without wallpaper)
+  const msgAlpha = hasWallpaper
+    ? Math.max(0.52, Number((panelOpacity * 0.86).toFixed(3)))
+    : theme.isLight
+      ? 0.92
+      : 0.78;
+  root.style.setProperty('--rn-glass-msg-bg', hexToRgba(theme.bgSurface, msgAlpha));
+  root.style.setProperty(
+    '--rn-glass-msg-hover',
+    hexToRgba(theme.bgElevated, Math.min(0.96, msgAlpha + 0.08))
+  );
+  root.style.setProperty(
+    '--rn-glass-msg-border',
+    theme.isLight ? 'rgba(15, 23, 42, 0.12)' : 'rgba(255, 255, 255, 0.11)'
+  );
 }

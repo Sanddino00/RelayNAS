@@ -15,9 +15,18 @@ import {
   Eye,
   EyeOff,
   AlertTriangle,
+  Image as ImageIcon,
+  Film,
+  LayoutList,
+  Layers,
 } from 'lucide-react';
-import type { PresenceStatus, UserProfile } from '../shared/types';
-import { apiRequest, uploadCustomIcon } from '../client/api';
+import type { MessageLayoutMode, PresenceStatus, UserProfile } from '../shared/types';
+import {
+  DEFAULT_APPEARANCE_PREFS,
+  LOCAL_WALLPAPER_MAX_BYTES,
+  type ClientAppearancePrefs,
+} from '../shared/appearance';
+import { apiRequest, formatBytesClient, uploadCustomIcon } from '../client/api';
 import { generateIdentityKeyPair } from '../client/cryptoClient';
 import {
   getRustDesktopHostInfo,
@@ -41,6 +50,13 @@ interface AccountModalProps {
   activeSessions: number;
   theme: ClientColorScheme;
   onThemeChange: (next: ClientColorScheme) => void;
+  appearancePrefs: ClientAppearancePrefs;
+  onAppearancePrefsChange: (next: ClientAppearancePrefs) => void;
+  localWallpaperPreviewUrl: string | null;
+  onUploadLocalWallpaper: (file: File) => Promise<void>;
+  onClearLocalWallpaper: () => Promise<void>;
+  usingServerTheme?: boolean;
+  activeServerName?: string | null;
   onClose: () => void;
   onUserUpdated: (user: UserProfile) => void;
 }
@@ -60,12 +76,20 @@ export function AccountModal({
   activeSessions,
   theme,
   onThemeChange,
+  appearancePrefs,
+  onAppearancePrefsChange,
+  localWallpaperPreviewUrl,
+  onUploadLocalWallpaper,
+  onClearLocalWallpaper,
+  usingServerTheme = false,
+  activeServerName = null,
   onClose,
   onUserUpdated,
 }: AccountModalProps) {
   const rustHost = getRustDesktopHostInfo();
   const [tab, setTab] = useState<'profile' | 'appearance' | 'security' | 'desktop'>('profile');
   const [themeFilter, setThemeFilter] = useState<ThemeFilterMode>('all');
+  const [uploadingWallpaper, setUploadingWallpaper] = useState(false);
   const [displayName, setDisplayName] = useState(user.displayName);
   const [email, setEmail] = useState(user.email || '');
   const [bio, setBio] = useState(user.bio);
@@ -91,6 +115,7 @@ export function AccountModal({
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const iconInputRef = useRef<HTMLInputElement | null>(null);
+  const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -278,6 +303,46 @@ export function AccountModal({
     });
   }
 
+  async function handleLocalWallpaperFileChange(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingWallpaper(true);
+    setError(null);
+    setMessage(null);
+    try {
+      await onUploadLocalWallpaper(file);
+      setMessage(
+        `Saved "${file.name}" locally on this PC (${formatBytesClient(file.size)}). Zero NAS storage used.`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to save local wallpaper.');
+    } finally {
+      setUploadingWallpaper(false);
+      if (wallpaperInputRef.current) wallpaperInputRef.current.value = '';
+    }
+  }
+
+  async function handleRemoveLocalWallpaper() {
+    setUploadingWallpaper(true);
+    setError(null);
+    setMessage(null);
+    try {
+      await onClearLocalWallpaper();
+      setMessage('Local custom wallpaper removed.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove local wallpaper.');
+    } finally {
+      setUploadingWallpaper(false);
+    }
+  }
+
+  function updateAppearance(patch: Partial<ClientAppearancePrefs>) {
+    onAppearancePrefsChange({
+      ...appearancePrefs,
+      ...patch,
+    });
+  }
+
   const navItems: Array<{
     id: 'profile' | 'appearance' | 'security' | 'desktop';
     label: string;
@@ -285,7 +350,12 @@ export function AccountModal({
     Icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'profile', label: 'My Profile', subtitle: 'Avatar, status, and bio', Icon: User },
-    { id: 'appearance', label: 'Appearance', subtitle: 'Theme presets & custom palette', Icon: Palette },
+    {
+      id: 'appearance',
+      label: 'Appearance',
+      subtitle: 'Themes, wallpapers, glass cards & layout',
+      Icon: Palette,
+    },
     { id: 'security', label: 'Password & Keys', subtitle: 'Password rotation & E2EE key', Icon: ShieldCheck },
     ...(rustHost
       ? [{ id: 'desktop' as const, label: 'Desktop App', subtitle: 'Native config & server URL', Icon: Monitor }]
@@ -802,6 +872,371 @@ export function AccountModal({
                       </button>
                     );
                   })}
+                </div>
+
+                {/* LOCAL PC CUSTOM WALLPAPER (IMAGE, GIF, OR LOOPING VIDEO) */}
+                <div className="pt-4 border-t border-[var(--rn-border)] space-y-4">
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <h3 className="text-sm font-semibold text-[var(--rn-text-primary)] flex items-center gap-2">
+                        {appearancePrefs.localWallpaperKind === 'video' ? (
+                          <Film className="w-4 h-4 text-[var(--rn-accent)]" />
+                        ) : (
+                          <ImageIcon className="w-4 h-4 text-[var(--rn-accent)]" />
+                        )}
+                        <span>Custom Background Wallpaper (This PC Only)</span>
+                      </h3>
+                      <p className="text-xs text-[var(--rn-text-muted)] mt-0.5">
+                        Pick any PNG, JPG, WebP, animated GIF, or silent looping MP4 / WebM video (up to{' '}
+                        {formatBytesClient(LOCAL_WALLPAPER_MAX_BYTES)}). Stored locally on your PC — uses zero NAS space.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <input
+                        ref={wallpaperInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif,image/avif,video/mp4,video/webm"
+                        onChange={(e) => void handleLocalWallpaperFileChange(e)}
+                        aria-label="Choose local background image, GIF, or looping video"
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={uploadingWallpaper}
+                        onClick={() => wallpaperInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--rn-accent)] hover:bg-[var(--rn-accent-hover)] text-xs font-medium text-white whitespace-nowrap transition-colors disabled:opacity-60"
+                      >
+                        <Upload className="w-3.5 h-3.5" />
+                        <span>
+                          {uploadingWallpaper
+                            ? 'Saving...'
+                            : localWallpaperPreviewUrl
+                              ? 'Change Wallpaper'
+                              : 'Choose File'}
+                        </span>
+                      </button>
+                      {localWallpaperPreviewUrl && (
+                        <button
+                          type="button"
+                          disabled={uploadingWallpaper}
+                          onClick={() => void handleRemoveLocalWallpaper()}
+                          aria-label="Remove local wallpaper"
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-[#DC2626]/12 hover:bg-[#DC2626]/20 text-xs font-medium text-[#EF4444] whitespace-nowrap transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          <span>Clear</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {localWallpaperPreviewUrl && (
+                    <div className="rounded-xl border border-[var(--rn-border)] overflow-hidden bg-[var(--rn-bg-main)]">
+                      <div className="relative h-32 w-full overflow-hidden">
+                        {appearancePrefs.localWallpaperKind === 'video' ? (
+                          <video
+                            src={localWallpaperPreviewUrl}
+                            autoPlay
+                            loop
+                            muted
+                            playsInline
+                            className="w-full h-full object-cover"
+                            style={{
+                              filter:
+                                appearancePrefs.backgroundBlur > 0
+                                  ? `blur(${appearancePrefs.backgroundBlur}px)`
+                                  : undefined,
+                              transform:
+                                appearancePrefs.backgroundBlur > 0 ? 'scale(1.06)' : undefined,
+                            }}
+                          />
+                        ) : (
+                          <img
+                            src={localWallpaperPreviewUrl}
+                            alt="Custom local background preview"
+                            className="w-full h-full object-cover"
+                            style={{
+                              filter:
+                                appearancePrefs.backgroundBlur > 0
+                                  ? `blur(${appearancePrefs.backgroundBlur}px)`
+                                  : undefined,
+                              transform:
+                                appearancePrefs.backgroundBlur > 0 ? 'scale(1.06)' : undefined,
+                            }}
+                          />
+                        )}
+                        <div
+                          className="absolute inset-0 flex items-center justify-center p-4"
+                          style={{
+                            backgroundColor: theme.isLight
+                              ? `rgba(255, 255, 255, ${appearancePrefs.backgroundDim})`
+                              : `rgba(5, 8, 14, ${appearancePrefs.backgroundDim})`,
+                          }}
+                        >
+                          <div
+                            className="px-3.5 py-2 border text-xs max-w-xs"
+                            style={{
+                              borderRadius: `${appearancePrefs.cornerRadiusPx}px`,
+                              backgroundColor: 'var(--rn-glass-msg-bg)',
+                              borderColor: 'var(--rn-glass-msg-border)',
+                              backdropFilter: 'blur(12px)',
+                            }}
+                          >
+                            <p className="font-semibold text-[var(--rn-text-primary)]">
+                              Message readability preview
+                            </p>
+                            <p className="text-[11px] text-[var(--rn-text-secondary)] mt-0.5">
+                              {appearancePrefs.localWallpaperName || 'Local wallpaper active'}
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="p-3 rounded-xl bg-[var(--rn-bg-main)] border border-[var(--rn-border)]">
+                      <div className="flex items-center justify-between text-xs mb-1.5">
+                        <label htmlFor="wp-dim" className="font-medium text-[var(--rn-text-secondary)]">
+                          Background Dim
+                        </label>
+                        <span className="font-mono text-[11px] text-[var(--rn-text-primary)] tabular-nums">
+                          {Math.round(appearancePrefs.backgroundDim * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        id="wp-dim"
+                        type="range"
+                        min={0}
+                        max={90}
+                        step={2}
+                        value={Math.round(appearancePrefs.backgroundDim * 100)}
+                        onChange={(e) =>
+                          updateAppearance({ backgroundDim: Number(e.target.value) / 100 })
+                        }
+                        className="w-full accent-[var(--rn-accent)]"
+                      />
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-[var(--rn-bg-main)] border border-[var(--rn-border)]">
+                      <div className="flex items-center justify-between text-xs mb-1.5">
+                        <label htmlFor="wp-blur" className="font-medium text-[var(--rn-text-secondary)]">
+                          Background Blur
+                        </label>
+                        <span className="font-mono text-[11px] text-[var(--rn-text-primary)] tabular-nums">
+                          {appearancePrefs.backgroundBlur}px
+                        </span>
+                      </div>
+                      <input
+                        id="wp-blur"
+                        type="range"
+                        min={0}
+                        max={24}
+                        step={1}
+                        value={appearancePrefs.backgroundBlur}
+                        onChange={(e) =>
+                          updateAppearance({ backgroundBlur: Number(e.target.value) })
+                        }
+                        className="w-full accent-[var(--rn-accent)]"
+                      />
+                    </div>
+
+                    <div className="p-3 rounded-xl bg-[var(--rn-bg-main)] border border-[var(--rn-border)]">
+                      <div className="flex items-center justify-between text-xs mb-1.5">
+                        <label
+                          htmlFor="wp-panel-opacity"
+                          className="font-medium text-[var(--rn-text-secondary)]"
+                        >
+                          Frosted Panel Opacity
+                        </label>
+                        <span className="font-mono text-[11px] text-[var(--rn-text-primary)] tabular-nums">
+                          {Math.round(appearancePrefs.panelOpacity * 100)}%
+                        </span>
+                      </div>
+                      <input
+                        id="wp-panel-opacity"
+                        type="range"
+                        min={40}
+                        max={100}
+                        step={2}
+                        value={Math.round(appearancePrefs.panelOpacity * 100)}
+                        onChange={(e) =>
+                          updateAppearance({ panelOpacity: Number(e.target.value) / 100 })
+                        }
+                        className="w-full accent-[var(--rn-accent)]"
+                      />
+                    </div>
+                  </div>
+
+                  <label className="flex items-start justify-between gap-3 p-3 rounded-xl bg-[var(--rn-bg-main)] border border-[var(--rn-border)] cursor-pointer">
+                    <div className="min-w-0">
+                      <span className="text-xs font-medium text-[var(--rn-text-primary)]">
+                        Auto-pause looping video wallpapers when window is unfocused
+                      </span>
+                      <p className="text-[11px] text-[var(--rn-text-muted)] mt-0.5">
+                        Pauses background MP4 / WebM playback whenever RelayNAS is minimized or in the background to save CPU/GPU.
+                      </p>
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={appearancePrefs.pauseVideoWhenUnfocused}
+                      onChange={(e) =>
+                        updateAppearance({ pauseVideoWhenUnfocused: e.target.checked })
+                      }
+                      className="mt-0.5 rounded shrink-0 accent-[var(--rn-accent)]"
+                    />
+                  </label>
+                </div>
+
+                {/* MESSAGE LAYOUT & UI CORNER RADIUS */}
+                <div className="pt-4 border-t border-[var(--rn-border)] space-y-4">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-semibold text-[var(--rn-text-primary)] flex items-center gap-2">
+                        <LayoutList className="w-4 h-4 text-[var(--rn-accent)]" />
+                        <span>Message Layout &amp; Corner Style</span>
+                      </h3>
+                      <p className="text-xs text-[var(--rn-text-muted)] mt-0.5">
+                        Choose how messages render in channels and DMs, plus adjust UI corner roundness.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateAppearance({
+                          messageLayout: DEFAULT_APPEARANCE_PREFS.messageLayout,
+                          cornerRadiusPx: DEFAULT_APPEARANCE_PREFS.cornerRadiusPx,
+                          backgroundDim: DEFAULT_APPEARANCE_PREFS.backgroundDim,
+                          backgroundBlur: DEFAULT_APPEARANCE_PREFS.backgroundBlur,
+                          panelOpacity: DEFAULT_APPEARANCE_PREFS.panelOpacity,
+                        });
+                        setMessage('Reset layout, glass opacity, and corner radius to defaults.');
+                      }}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--rn-bg-elevated)] hover:opacity-90 text-xs font-medium text-[var(--rn-text-primary)] whitespace-nowrap shrink-0"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      <span>Reset Style</span>
+                    </button>
+                  </div>
+
+                  <div
+                    role="radiogroup"
+                    aria-label="Message layout style"
+                    className="grid grid-cols-1 sm:grid-cols-3 gap-3"
+                  >
+                    {(
+                      [
+                        {
+                          id: 'classic' as MessageLayoutMode,
+                          title: 'Classic Discord',
+                          desc: 'Full avatars and clean open message rows.',
+                        },
+                        {
+                          id: 'glass' as MessageLayoutMode,
+                          title: 'Frosted Glass Cards',
+                          desc: 'Translucent message bubbles that stay legible over wallpapers.',
+                        },
+                        {
+                          id: 'compact' as MessageLayoutMode,
+                          title: 'Compact IRC',
+                          desc: 'Dense single-flow rows with inline timestamps for high info density.',
+                        },
+                      ] as const
+                    ).map((opt) => {
+                      const active = appearancePrefs.messageLayout === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          role="radio"
+                          aria-checked={active}
+                          data-testid={`message-layout-${opt.id}`}
+                          onClick={() => updateAppearance({ messageLayout: opt.id })}
+                          className={`p-3 rounded-xl border text-left transition-colors ${
+                            active
+                              ? 'border-[var(--rn-accent)] bg-[var(--rn-accent)]/12'
+                              : 'border-[var(--rn-border)] bg-[var(--rn-bg-main)] hover:border-[var(--rn-accent)]/60'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-2 mb-1">
+                            <span className="text-xs font-semibold text-[var(--rn-text-primary)]">
+                              {opt.title}
+                            </span>
+                            {active && (
+                              <span className="w-4 h-4 rounded-full bg-[var(--rn-accent)] text-white flex items-center justify-center shrink-0">
+                                <Check className="w-2.5 h-2.5" />
+                              </span>
+                            )}
+                          </div>
+                          <p className="text-[11px] text-[var(--rn-text-muted)] leading-relaxed">
+                            {opt.desc}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+
+                  <div className="p-3.5 rounded-xl bg-[var(--rn-bg-main)] border border-[var(--rn-border)]">
+                    <div className="flex items-center justify-between text-xs mb-2">
+                      <label htmlFor="ui-corner-radius" className="font-medium text-[var(--rn-text-primary)]">
+                        UI Corner Radius
+                      </label>
+                      <span className="font-mono text-[11px] text-[var(--rn-text-primary)] tabular-nums">
+                        {appearancePrefs.cornerRadiusPx}px (
+                        {appearancePrefs.cornerRadiusPx <= 5
+                          ? 'Sharp'
+                          : appearancePrefs.cornerRadiusPx <= 12
+                            ? 'Soft'
+                            : 'Rounded'}
+                        )
+                      </span>
+                    </div>
+                    <input
+                      id="ui-corner-radius"
+                      type="range"
+                      min={2}
+                      max={20}
+                      step={1}
+                      value={appearancePrefs.cornerRadiusPx}
+                      onChange={(e) =>
+                        updateAppearance({ cornerRadiusPx: Number(e.target.value) })
+                      }
+                      className="w-full accent-[var(--rn-accent)]"
+                    />
+                    <div className="flex items-center justify-between text-[10px] text-[var(--rn-text-muted)] mt-1">
+                      <span>Sharp (2px)</span>
+                      <span>Soft (10px)</span>
+                      <span>Rounded (20px)</span>
+                    </div>
+                  </div>
+                </div>
+
+                {/* SERVER THEMES OPT-IN / OPT-OUT */}
+                <div className="pt-4 border-t border-[var(--rn-border)]">
+                  <label className="flex items-start justify-between gap-3 p-3.5 rounded-xl bg-[var(--rn-bg-main)] border border-[var(--rn-border)] cursor-pointer">
+                    <div className="min-w-0">
+                      <span className="flex items-center gap-2 text-xs font-semibold text-[var(--rn-text-primary)]">
+                        <Layers className="w-3.5 h-3.5 text-[var(--rn-accent)] shrink-0" />
+                        <span>Show Server Custom Themes &amp; Backgrounds</span>
+                      </span>
+                      <p className="text-[11px] text-[var(--rn-text-muted)] mt-1 leading-relaxed">
+                        Display server-defined color palettes and backgrounds when viewing servers that configure them. Turn this off to always keep your own personal theme and wallpaper.
+                      </p>
+                      {usingServerTheme && activeServerName && (
+                        <p className="text-[11px] text-[var(--rn-accent)] mt-1.5 font-medium">
+                          Currently viewing custom theme from &ldquo;{activeServerName}&rdquo;.
+                        </p>
+                      )}
+                    </div>
+                    <input
+                      type="checkbox"
+                      checked={appearancePrefs.allowServerThemes}
+                      onChange={(e) =>
+                        updateAppearance({ allowServerThemes: e.target.checked })
+                      }
+                      className="mt-0.5 rounded shrink-0 accent-[var(--rn-accent)]"
+                    />
+                  </label>
                 </div>
 
                 <div className="pt-4 border-t border-[var(--rn-border)] space-y-3">

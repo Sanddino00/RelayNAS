@@ -541,6 +541,55 @@ export async function fetchAuthorizedBlob(url: string, token: string): Promise<B
   return res.blob();
 }
 
+export async function uploadServerBackground(
+  serverId: string,
+  file: File,
+  token: string
+): Promise<{ id: string; mimeType: string; fileSize: number }> {
+  const form = new FormData();
+  form.append('background', file, file.name);
+  const res = await fetch(`/api/servers/${encodeURIComponent(serverId)}/background`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+    },
+    body: form,
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    throw new ApiError(String(data.error || 'Server background upload failed'), res.status);
+  }
+  return data.background as { id: string; mimeType: string; fileSize: number };
+}
+
+export async function updateServerTheme(
+  serverId: string,
+  themeConfig: import('../shared/types').ServerThemeConfig | null,
+  token: string
+): Promise<{ server: import('../shared/types').ServerSummary }> {
+  return apiRequest<{ server: import('../shared/types').ServerSummary }>(
+    `/api/servers/${encodeURIComponent(serverId)}/theme`,
+    {
+      method: 'PATCH',
+      token,
+      body: { themeConfig },
+    }
+  );
+}
+
+export async function deleteServerBackground(
+  serverId: string,
+  token: string
+): Promise<{ server: import('../shared/types').ServerSummary }> {
+  return apiRequest<{ server: import('../shared/types').ServerSummary }>(
+    `/api/servers/${encodeURIComponent(serverId)}/background`,
+    {
+      method: 'DELETE',
+      token,
+    }
+  );
+}
+
 export function formatBytesClient(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
   const units = ['B', 'KB', 'MB', 'GB', 'TB'];

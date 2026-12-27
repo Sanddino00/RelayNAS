@@ -42,6 +42,7 @@ import {
   type UserProfile,
   type VoiceIceConfig,
 } from '../shared/types';
+import { parseStoredServerThemeConfig } from '../shared/appearance';
 import {
   DEFAULT_BOT_AUTOMOD,
   sanitizeAutoModConfig,
@@ -93,6 +94,12 @@ export function getIconsDir(config: NasRuntimeConfig): string {
 
 export function getReactionsDir(config: NasRuntimeConfig): string {
   const dir = path.join(config.attachmentsDir, 'reactions');
+  ensureDir(dir);
+  return dir;
+}
+
+export function getBackgroundsDir(config: NasRuntimeConfig): string {
+  const dir = path.join(config.attachmentsDir, 'backgrounds');
   ensureDir(dir);
   return dir;
 }
@@ -752,8 +759,19 @@ export function initSchema(db: DatabaseSync): void {
   addColumnIfMissing(db, 'users', 'is_bot', 'INTEGER NOT NULL DEFAULT 0');
   addColumnIfMissing(db, 'server_bots', 'icon_id', 'TEXT');
   addColumnIfMissing(db, 'server_bots', 'command_role_locks_json', "TEXT NOT NULL DEFAULT '{}'");
+  addColumnIfMissing(db, 'servers', 'theme_json', 'TEXT');
 
   db.exec(`
+    CREATE TABLE IF NOT EXISTS server_backgrounds (
+      id TEXT PRIMARY KEY,
+      server_id TEXT NOT NULL REFERENCES servers(id) ON DELETE CASCADE,
+      uploader_id TEXT NOT NULL,
+      mime_type TEXT NOT NULL,
+      file_size INTEGER NOT NULL,
+      stored_filename TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_server_backgrounds_server ON server_backgrounds(server_id);
     CREATE INDEX IF NOT EXISTS idx_attachments_sha256 ON attachments(sha256);
     CREATE INDEX IF NOT EXISTS idx_attachments_stored_filename ON attachments(stored_filename);
   `);
@@ -895,6 +913,22 @@ export function deleteServerCompletely(
     unlinkedFiles += deleteChannelAttachmentsSafely(db, attachmentsDir, ch.id);
   }
 
+  const bgRows = db
+    .prepare('SELECT stored_filename FROM server_backgrounds WHERE server_id = ?')
+    .all(serverId) as Array<{ stored_filename: string }>;
+  const backgroundsDir = path.join(attachmentsDir, 'backgrounds');
+  for (const bg of bgRows) {
+    try {
+      const target = resolveSafeChildPath(backgroundsDir, bg.stored_filename);
+      if (fs.existsSync(target)) {
+        fs.unlinkSync(target);
+        unlinkedFiles += 1;
+      }
+    } catch {
+      // Ignore missing or invalid background paths on cleanup
+    }
+  }
+
   const botRow = db
     .prepare('SELECT bot_user_id FROM server_bots WHERE server_id = ?')
     .get(serverId) as { bot_user_id: string } | undefined;
@@ -915,6 +949,7 @@ export function initDatabaseContext(): DatabaseContext {
   ensureDir(config.attachmentsDir);
   ensureDir(path.join(config.attachmentsDir, 'icons'));
   ensureDir(path.join(config.attachmentsDir, 'reactions'));
+  ensureDir(path.join(config.attachmentsDir, 'backgrounds'));
 
   const db = new DatabaseSync(config.dbPath);
   initSchema(db);
@@ -1125,6 +1160,7 @@ export function getServersForUser(db: DatabaseSync, userId: string, globalRole: 
       roles,
       memberCount: Number(countRow?.cnt || 0),
       roomKeyWrapped: String(s.room_key_wrapped),
+      themeConfig: parseStoredServerThemeConfig(s.theme_json),
     };
   });
 }

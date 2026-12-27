@@ -283,6 +283,36 @@ export interface VoiceParticipant {
   joinedAt: number;
 }
 
+export type MessageLayoutMode = 'classic' | 'glass' | 'compact';
+
+export type BackgroundMediaKind = 'image' | 'video';
+
+export interface ServerThemeColors {
+  presetId?: string | null;
+  bgMain: string;
+  bgSidebar: string;
+  bgRail: string;
+  bgSurface: string;
+  bgElevated: string;
+  accent: string;
+  accentHover: string;
+  textPrimary: string;
+  textSecondary: string;
+  textMuted: string;
+  borderSubtle: string;
+  isLight?: boolean;
+}
+
+export interface ServerThemeConfig {
+  enabled: boolean;
+  colors: ServerThemeColors | null;
+  backgroundId: string | null;
+  backgroundMimeType: string | null;
+  backgroundDim: number;
+  backgroundBlur: number;
+  panelOpacity: number;
+}
+
 export interface ServerSummary {
   id: string;
   name: string;
@@ -298,6 +328,7 @@ export interface ServerSummary {
   roles: ServerRole[];
   memberCount: number;
   roomKeyWrapped?: string | null;
+  themeConfig?: ServerThemeConfig | null;
 }
 
 export interface AttachmentMeta {
