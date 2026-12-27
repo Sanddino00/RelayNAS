@@ -1,3 +1,5 @@
+export type ThemeFilterMode = 'all' | 'dark' | 'light';
+
 export interface ClientColorScheme {
   id: string;
   name: string;
@@ -47,6 +49,36 @@ export const THEME_PRESETS: ClientColorScheme[] = [
     borderSubtle: 'rgba(255, 255, 255, 0.09)',
   },
   {
+    id: 'discord-ash',
+    name: 'Charcoal Blurple',
+    bgMain: '#313338',
+    bgSidebar: '#2B2D31',
+    bgRail: '#1E1F22',
+    bgSurface: '#2B2D31',
+    bgElevated: '#383A40',
+    accent: '#5865F2',
+    accentHover: '#4752C4',
+    textPrimary: '#F2F3F5',
+    textSecondary: '#C4C9CE',
+    textMuted: '#949BA4',
+    borderSubtle: 'rgba(255, 255, 255, 0.08)',
+  },
+  {
+    id: 'oled-pitch',
+    name: 'OLED Pitch',
+    bgMain: '#000000',
+    bgSidebar: '#08090B',
+    bgRail: '#000000',
+    bgSurface: '#0E1014',
+    bgElevated: '#171A21',
+    accent: '#2563EB',
+    accentHover: '#1D4ED8',
+    textPrimary: '#F8FAFC',
+    textSecondary: '#CBD5E1',
+    textMuted: '#8593A8',
+    borderSubtle: 'rgba(255, 255, 255, 0.11)',
+  },
+  {
     id: 'emerald-zfs',
     name: 'Emerald Terminal',
     bgMain: '#0A100E',
@@ -77,6 +109,51 @@ export const THEME_PRESETS: ClientColorScheme[] = [
     borderSubtle: 'rgba(236, 239, 244, 0.09)',
   },
   {
+    id: 'ocean-abyss',
+    name: 'Ocean Abyss',
+    bgMain: '#0B1520',
+    bgSidebar: '#0F1C2A',
+    bgRail: '#070E16',
+    bgSurface: '#142436',
+    bgElevated: '#1C3148',
+    accent: '#0E7490',
+    accentHover: '#155E75',
+    textPrimary: '#EEF6FC',
+    textSecondary: '#B5CADB',
+    textMuted: '#7B97B0',
+    borderSubtle: 'rgba(186, 230, 253, 0.1)',
+  },
+  {
+    id: 'amethyst-dusk',
+    name: 'Amethyst Dusk',
+    bgMain: '#16141F',
+    bgSidebar: '#1C1928',
+    bgRail: '#110F18',
+    bgSurface: '#221F30',
+    bgElevated: '#2C283E',
+    accent: '#7C3AED',
+    accentHover: '#6D28D9',
+    textPrimary: '#F3F1FA',
+    textSecondary: '#C8C2DE',
+    textMuted: '#8E86AA',
+    borderSubtle: 'rgba(232, 226, 255, 0.09)',
+  },
+  {
+    id: 'crimson-velvet',
+    name: 'Crimson Velvet',
+    bgMain: '#140E11',
+    bgSidebar: '#1B1216',
+    bgRail: '#0E090B',
+    bgSurface: '#22161B',
+    bgElevated: '#2E1E25',
+    accent: '#E11D48',
+    accentHover: '#BE123C',
+    textPrimary: '#FAF2F4',
+    textSecondary: '#D8C0C7',
+    textMuted: '#9E828B',
+    borderSubtle: 'rgba(255, 228, 235, 0.09)',
+  },
+  {
     id: 'amber-studio',
     name: 'Amber Carbon',
     bgMain: '#121110',
@@ -90,6 +167,21 @@ export const THEME_PRESETS: ClientColorScheme[] = [
     textSecondary: '#CBC3B8',
     textMuted: '#8F867A',
     borderSubtle: 'rgba(245, 242, 238, 0.09)',
+  },
+  {
+    id: 'forest-moss',
+    name: 'Pine & Copper',
+    bgMain: '#101511',
+    bgSidebar: '#151C16',
+    bgRail: '#0B0F0C',
+    bgSurface: '#1B241D',
+    bgElevated: '#243027',
+    accent: '#C2591A',
+    accentHover: '#A34712',
+    textPrimary: '#F1F5F0',
+    textSecondary: '#C1CCC0',
+    textMuted: '#869685',
+    borderSubtle: 'rgba(220, 238, 220, 0.09)',
   },
   {
     id: 'crisp-daylight',
@@ -107,7 +199,65 @@ export const THEME_PRESETS: ClientColorScheme[] = [
     borderSubtle: 'rgba(15, 23, 42, 0.1)',
     isLight: true,
   },
+  {
+    id: 'warm-parchment',
+    name: 'Warm Parchment',
+    bgMain: '#FAF8F4',
+    bgSidebar: '#F2EFE9',
+    bgRail: '#E8E4DC',
+    bgSurface: '#FFFFFF',
+    bgElevated: '#E9E4DA',
+    accent: '#15803D',
+    accentHover: '#166534',
+    textPrimary: '#1C1917',
+    textSecondary: '#44403C',
+    textMuted: '#6E675F',
+    borderSubtle: 'rgba(28, 25, 23, 0.11)',
+    isLight: true,
+  },
+  {
+    id: 'lavender-mist',
+    name: 'Lavender Mist',
+    bgMain: '#FBFBFE',
+    bgSidebar: '#F3F2FA',
+    bgRail: '#E8E6F5',
+    bgSurface: '#FFFFFF',
+    bgElevated: '#E5E3F3',
+    accent: '#6D28D9',
+    accentHover: '#5B21B6',
+    textPrimary: '#18162B',
+    textSecondary: '#3E3B5C',
+    textMuted: '#666287',
+    borderSubtle: 'rgba(24, 22, 43, 0.11)',
+    isLight: true,
+  },
+  {
+    id: 'rose-quartz',
+    name: 'Rose Quartz',
+    bgMain: '#FDFBFC',
+    bgSidebar: '#F8F2F5',
+    bgRail: '#EFE5EA',
+    bgSurface: '#FFFFFF',
+    bgElevated: '#ECE0E6',
+    accent: '#BE185D',
+    accentHover: '#9D174D',
+    textPrimary: '#24141C',
+    textSecondary: '#4E3542',
+    textMuted: '#7A5E6C',
+    borderSubtle: 'rgba(36, 20, 28, 0.11)',
+    isLight: true,
+  },
 ];
+
+export function filterThemePresets(mode: ThemeFilterMode): ClientColorScheme[] {
+  if (mode === 'dark') {
+    return THEME_PRESETS.filter((preset) => !preset.isLight);
+  }
+  if (mode === 'light') {
+    return THEME_PRESETS.filter((preset) => Boolean(preset.isLight));
+  }
+  return THEME_PRESETS;
+}
 
 const STORAGE_KEY = 'relaynas_client_theme_v1';
 

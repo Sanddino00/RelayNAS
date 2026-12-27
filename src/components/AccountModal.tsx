@@ -27,8 +27,10 @@ import {
 } from '../client/desktopBridge';
 import {
   THEME_PRESETS,
+  filterThemePresets,
   getDefaultTheme,
   type ClientColorScheme,
+  type ThemeFilterMode,
 } from '../client/theme';
 import { CustomIconImg } from './MediaAsset';
 import { AvatarCropModal } from './AvatarCropModal';
@@ -63,6 +65,7 @@ export function AccountModal({
 }: AccountModalProps) {
   const rustHost = getRustDesktopHostInfo();
   const [tab, setTab] = useState<'profile' | 'appearance' | 'security' | 'desktop'>('profile');
+  const [themeFilter, setThemeFilter] = useState<ThemeFilterMode>('all');
   const [displayName, setDisplayName] = useState(user.displayName);
   const [email, setEmail] = useState(user.email || '');
   const [bio, setBio] = useState(user.bio);
@@ -397,13 +400,19 @@ export function AccountModal({
             {error && (
               <div
                 role="alert"
-                className="mb-4 p-3 rounded-lg bg-[#DC2626]/10 border border-[#DC2626]/30 text-xs text-[#FCA5A5]"
+                className={`mb-4 p-3 rounded-lg bg-[#DC2626]/10 border border-[#DC2626]/30 text-xs ${
+                  theme.isLight ? 'text-[#B91C1C]' : 'text-[#FCA5A5]'
+                }`}
               >
                 {error}
               </div>
             )}
             {message && (
-              <div className="mb-4 p-3 rounded-lg bg-[#16A34A]/10 border border-[#16A34A]/30 text-xs text-[#4ADE80] flex items-center gap-2">
+              <div
+                className={`mb-4 p-3 rounded-lg bg-[#16A34A]/10 border border-[#16A34A]/30 text-xs flex items-center gap-2 ${
+                  theme.isLight ? 'text-[#15803D]' : 'text-[#4ADE80]'
+                }`}
+              >
                 <Check className="w-3.5 h-3.5 shrink-0" />
                 <span>{message}</span>
               </div>
@@ -656,40 +665,140 @@ export function AccountModal({
                   </button>
                 </div>
 
-                <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-                  {THEME_PRESETS.map((preset) => {
+                <div className="flex items-center justify-between gap-3 flex-wrap">
+                  <div
+                    role="tablist"
+                    aria-label="Filter themes by brightness"
+                    className="inline-flex items-center gap-1 p-1 rounded-lg bg-[var(--rn-bg-main)] border border-[var(--rn-border)]"
+                  >
+                    {(
+                      [
+                        { id: 'all', label: `All (${THEME_PRESETS.length})` },
+                        { id: 'dark', label: `Dark (${filterThemePresets('dark').length})` },
+                        { id: 'light', label: `Light (${filterThemePresets('light').length})` },
+                      ] as const
+                    ).map((opt) => (
+                      <button
+                        key={opt.id}
+                        type="button"
+                        role="tab"
+                        aria-selected={themeFilter === opt.id}
+                        onClick={() => setThemeFilter(opt.id)}
+                        className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors whitespace-nowrap shrink-0 tabular-nums ${
+                          themeFilter === opt.id
+                            ? 'bg-[var(--rn-accent)] text-white'
+                            : 'text-[var(--rn-text-secondary)] hover:text-[var(--rn-text-primary)]'
+                        }`}
+                      >
+                        {opt.label}
+                      </button>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-[var(--rn-text-muted)]">
+                    Active: <span className="font-medium text-[var(--rn-text-primary)]">{theme.name}</span>
+                  </p>
+                </div>
+
+                <div data-testid="theme-presets-grid" className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+                  {filterThemePresets(themeFilter).map((preset) => {
                     const selected = theme.id === preset.id;
                     return (
                       <button
                         key={preset.id}
                         type="button"
+                        data-testid={`theme-preset-${preset.id}`}
+                        aria-pressed={selected}
                         onClick={() => {
                           onThemeChange(preset);
                           setMessage(`Applied "${preset.name}" theme locally.`);
                         }}
-                        className={`p-3 rounded-xl border text-left transition-colors ${
+                        className={`group p-2.5 rounded-xl border text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--rn-accent)] ${
                           selected
                             ? 'border-[var(--rn-accent)] bg-[var(--rn-accent)]/12'
                             : 'border-[var(--rn-border)] bg-[var(--rn-bg-main)] hover:border-[var(--rn-accent)]/60'
                         }`}
                       >
-                        <div className="flex items-center gap-1.5 mb-2.5">
-                          <span
-                            className="w-5 h-5 rounded-md border border-black/20"
-                            style={{ backgroundColor: preset.bgMain }}
-                          />
-                          <span
-                            className="w-5 h-5 rounded-md border border-black/20"
+                        {/* Miniature 3-pane RelayNAS workspace preview */}
+                        <div
+                          className="h-14 w-full rounded-lg overflow-hidden border flex mb-2.5"
+                          style={{
+                            backgroundColor: preset.bgMain,
+                            borderColor: preset.borderSubtle,
+                          }}
+                        >
+                          <div
+                            className="w-3.5 h-full flex flex-col items-center justify-start gap-1 pt-1.5 shrink-0"
+                            style={{ backgroundColor: preset.bgRail }}
+                          >
+                            <span
+                              className="w-2 h-2 rounded-sm"
+                              style={{ backgroundColor: preset.accent }}
+                            />
+                            <span
+                              className="w-2 h-2 rounded-full opacity-45"
+                              style={{ backgroundColor: preset.textMuted }}
+                            />
+                          </div>
+                          <div
+                            className="w-9 h-full p-1.5 flex flex-col gap-1 shrink-0"
                             style={{ backgroundColor: preset.bgSidebar }}
-                          />
-                          <span
-                            className="w-5 h-5 rounded-md"
-                            style={{ backgroundColor: preset.accent }}
-                          />
+                          >
+                            <span
+                              className="h-1.5 w-full rounded-sm opacity-80"
+                              style={{ backgroundColor: preset.bgElevated }}
+                            />
+                            <span
+                              className="h-1 w-4/5 rounded-sm opacity-50"
+                              style={{ backgroundColor: preset.textMuted }}
+                            />
+                            <span
+                              className="h-1 w-3/5 rounded-sm opacity-40"
+                              style={{ backgroundColor: preset.textMuted }}
+                            />
+                          </div>
+                          <div className="flex-1 p-1.5 flex flex-col justify-between min-w-0">
+                            <div className="space-y-1">
+                              <span
+                                className="block h-1.5 w-3/4 rounded-sm opacity-85"
+                                style={{ backgroundColor: preset.textPrimary }}
+                              />
+                              <span
+                                className="block h-1 w-1/2 rounded-sm opacity-45"
+                                style={{ backgroundColor: preset.textSecondary }}
+                              />
+                            </div>
+                            <div className="flex items-center justify-between gap-1">
+                              <span
+                                className="h-2 flex-1 rounded-sm"
+                                style={{ backgroundColor: preset.bgSurface }}
+                              />
+                              <span
+                                className="h-2 w-4 rounded-sm shrink-0"
+                                style={{ backgroundColor: preset.accent }}
+                              />
+                            </div>
+                          </div>
                         </div>
-                        <p className="text-xs font-medium text-[var(--rn-text-primary)] truncate">
-                          {preset.name}
-                        </p>
+
+                        <div className="flex items-center justify-between gap-1.5">
+                          <div className="min-w-0">
+                            <p className="text-xs font-medium text-[var(--rn-text-primary)] truncate">
+                              {preset.name}
+                            </p>
+                            <p className="text-[10px] text-[var(--rn-text-muted)]">
+                              {preset.isLight ? 'Light' : 'Dark'}
+                            </p>
+                          </div>
+                          {selected && (
+                            <span
+                              className="w-4 h-4 rounded-full flex items-center justify-center shrink-0 text-white"
+                              style={{ backgroundColor: preset.accent }}
+                              aria-hidden="true"
+                            >
+                              <Check className="w-2.5 h-2.5" />
+                            </span>
+                          )}
+                        </div>
                       </button>
                     );
                   })}
