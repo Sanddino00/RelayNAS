@@ -9,6 +9,7 @@ import {
   isAllowedGithubDownloadUrl,
   normalizeGithubRepo,
   parseSha256Sums,
+  selectAndroidReleaseAsset,
   selectReleaseAssetForPlatform,
 } from './updates';
 import { parseNativeDesktopEvent, serializeRustHostAction } from '../shared/desktopBridge';
@@ -166,15 +167,27 @@ test('parseSha256Sums and selectReleaseAssetForPlatform parse CI release artifac
   assert.equal(parsed['RelayNAS-Windows-x64.exe'], hashA);
   assert.equal(parsed['RelayNAS-Linux-x64'], hashB);
 
+  assert.equal(extractSemverFromTag('android-v2.5.4'), '2.5.4');
+  assert.equal(compareSemver('android-v2.6.0', '2.5.4'), 1);
+
   const assets = [
     { name: 'SHA256SUMS.txt', browser_download_url: 'https://github.com/a', size: 200 },
     { name: 'RelayNAS-Windows-x64.exe', browser_download_url: 'https://github.com/win', size: 4_200_000 },
     { name: 'RelayNAS-macOS', browser_download_url: 'https://github.com/mac', size: 4_100_000 },
     { name: 'RelayNAS-Linux-x64', browser_download_url: 'https://github.com/lin', size: 4_000_000 },
+    { name: 'RelayNAS-Android.apk', browser_download_url: 'https://github.com/apk', size: 5_100_000 },
   ];
   assert.equal(selectReleaseAssetForPlatform(assets, 'windows')?.name, 'RelayNAS-Windows-x64.exe');
   assert.equal(selectReleaseAssetForPlatform(assets, 'macos')?.name, 'RelayNAS-macOS');
   assert.equal(selectReleaseAssetForPlatform(assets, 'linux')?.name, 'RelayNAS-Linux-x64');
+  assert.equal(selectAndroidReleaseAsset(assets)?.name, 'RelayNAS-Android.apk');
+  assert.equal(
+    selectAndroidReleaseAsset([
+      { name: 'SHA256SUMS.txt', browser_download_url: 'https://github.com/s', size: 120 },
+      { name: 'custom-release.apk', browser_download_url: 'https://github.com/c', size: 3_000_000 },
+    ])?.name,
+    'custom-release.apk'
+  );
 });
 
 test('desktopBridge parses update_status native events and serializes updater actions', () => {

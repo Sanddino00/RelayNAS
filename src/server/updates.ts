@@ -1,5 +1,6 @@
 import type { DesktopPlatform } from './desktopTemplates';
 import { DESKTOP_SHELL_VERSION } from './desktopTemplates';
+import { ANDROID_APP_VERSION } from './androidTemplates';
 
 export const DEFAULT_GITHUB_REPO = 'Sanddino00/RelayNAS';
 export const RELAYNAS_SERVER_VERSION = '2.5.0';
@@ -42,6 +43,27 @@ export interface DesktopUpdateManifest {
   latestVersion: string;
   updateAvailable: boolean;
   hasPrebuiltBinary: boolean;
+  releaseTag: string | null;
+  releaseUrl: string;
+  downloadUrl: string | null;
+  directGithubUrl: string | null;
+  apiAssetUrl?: string | null;
+  assetName: string | null;
+  fileSize: number | null;
+  sha256: string | null;
+  publishedAt: string | null;
+  checkedAt: number;
+  error?: string | null;
+}
+
+export interface AndroidUpdateManifest {
+  serverVersion: string;
+  androidAppVersion: string;
+  githubRepo: string;
+  currentVersion: string | null;
+  latestVersion: string;
+  updateAvailable: boolean;
+  hasPrebuiltApk: boolean;
   releaseTag: string | null;
   releaseUrl: string;
   downloadUrl: string | null;
@@ -320,7 +342,7 @@ export async function fetchVerifiedGithubReleaseResponse(opts: {
 }
 
 export function extractSemverFromTag(raw: string): string {
-  const cleaned = raw.trim().replace(/^desktop-/i, '').replace(/^v/i, '');
+  const cleaned = raw.trim().replace(/^(?:desktop|android)-/i, '').replace(/^v/i, '');
   const match = cleaned.match(/^(\d+)\.(\d+)\.(\d+)/);
   return match ? `${match[1]}.${match[2]}.${match[3]}` : cleaned;
 }
@@ -388,11 +410,29 @@ export function selectReleaseAssetForPlatform(
   return fallbackMatch || null;
 }
 
+export function selectAndroidReleaseAsset(
+  assets: GithubReleaseAsset[]
+): GithubReleaseAsset | null {
+  if (!Array.isArray(assets) || assets.length === 0) return null;
+  const preferredNames = ['RelayNAS-Android.apk', 'RelayNAS.apk', 'app-release.apk'];
+  for (const preferred of preferredNames) {
+    const exact = assets.find((a) => a.name.toLowerCase() === preferred.toLowerCase());
+    if (exact) return exact;
+  }
+  const fallbackMatch = assets.find((a) => {
+    const lower = a.name.toLowerCase();
+    return lower.endsWith('.apk');
+  });
+  return fallbackMatch || null;
+}
+
 interface CachedReleaseState {
   repo: string;
   fetchedAt: number;
   release: GithubReleaseRecord | null;
   shaMap: Record<string, string>;
+  androidRelease: GithubReleaseRecord | null;
+  androidShaMap: Record<string, string>;
   latestCommitSha: string | null;
   latestCommitMessage: string | null;
   latestCommitDate: string | null;
@@ -470,15 +510,58 @@ export async function getCachedGithubRepoState(
 
   let release: GithubReleaseRecord | null = null;
   let shaMap: Record<string, string> = {};
+  let androidRelease: GithubReleaseRecord | null = null;
+  let androidShaMap: Record<string, string> = {};
   let latestCommitSha: string | null = null;
   let latestCommitMessage: string | null = null;
   let latestCommitDate: string | null = null;
   let error: string | null = null;
 
+  const loadReleaseShaMap = async (
+    targetRelease: GithubReleaseRecord,
+    manifestFilename: string
+  ): Promise<Record<string, string>> => {
+    const map: Record<string, string> = {};
+    if (!targetRelease.assets) return map;
+    const manifestAsset = targetRelease.assets.find((a) => a.name === manifestFilename);
+    const sumsAsset = targetRelease.assets.find((a) => a.name === 'SHA256SUMS.txt');
+
+    if (manifestAsset && isAllowedGithubDownloadUrl(manifestAsset.browser_download_url)) {
+      const text = await fetchTextWithTimeout(manifestAsset.browser_download_url, manifestAsset.url);
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as {
+            assets?: Record<string, { name?: string; sha256?: string }>;
+          };
+          if (parsed.assets) {
+            for (const item of Object.values(parsed.assets)) {
+              if (item?.name && item?.sha256 && /^[a-fA-F0-9]{64}$/.test(item.sha256)) {
+                map[item.name] = item.sha256.toLowerCase();
+              }
+            }
+          }
+        } catch {
+          // fall back to SHA256SUMS.txt
+        }
+      }
+    }
+    if (
+      Object.keys(map).length === 0 &&
+      sumsAsset &&
+      isAllowedGithubDownloadUrl(sumsAsset.browser_download_url)
+    ) {
+      const sumsText = await fetchTextWithTimeout(sumsAsset.browser_download_url, sumsAsset.url);
+      if (sumsText) {
+        return parseSha256Sums(sumsText);
+      }
+    }
+    return map;
+  };
+
   try {
     const [releasesRes, commitRes] = await Promise.all([
       fetchJsonWithTimeout<GithubReleaseRecord[]>(
-        `https://api.github.com/repos/${repo}/releases?per_page=10`
+        `https://api.github.com/repos/${repo}/releases?per_page=15`
       ),
       fetchJsonWithTimeout<{
         sha?: string;
@@ -492,45 +575,28 @@ export async function getCachedGithubRepoState(
 
     if (releasesRes.ok && Array.isArray(releasesRes.data)) {
       const published = releasesRes.data.filter((r) => !r.draft);
+      const nonAndroidPublished = published.filter((r) => !/^android-v/i.test(r.tag_name));
       release =
-        published.find((r) => /^desktop-v/i.test(r.tag_name) && (r.assets?.length || 0) > 0) ||
-        published.find((r) => (r.assets?.length || 0) > 0) ||
-        published[0] ||
+        nonAndroidPublished.find((r) => /^desktop-v/i.test(r.tag_name) && (r.assets?.length || 0) > 0) ||
+        nonAndroidPublished.find((r) => (r.assets?.length || 0) > 0) ||
+        nonAndroidPublished[0] ||
         null;
 
-      if (release?.assets) {
-        const manifestAsset = release.assets.find((a) => a.name === 'desktop-manifest.json');
-        const sumsAsset = release.assets.find((a) => a.name === 'SHA256SUMS.txt');
+      androidRelease =
+        published.find(
+          (r) =>
+            /^android-v/i.test(r.tag_name) &&
+            Boolean(r.assets && selectAndroidReleaseAsset(r.assets))
+        ) ||
+        published.find((r) => Boolean(r.assets && selectAndroidReleaseAsset(r.assets))) ||
+        published.find((r) => /^android-v/i.test(r.tag_name)) ||
+        null;
 
-        if (manifestAsset && isAllowedGithubDownloadUrl(manifestAsset.browser_download_url)) {
-          const text = await fetchTextWithTimeout(manifestAsset.browser_download_url, manifestAsset.url);
-          if (text) {
-            try {
-              const parsed = JSON.parse(text) as {
-                assets?: Record<string, { name?: string; sha256?: string }>;
-              };
-              if (parsed.assets) {
-                for (const item of Object.values(parsed.assets)) {
-                  if (item?.name && item?.sha256 && /^[a-fA-F0-9]{64}$/.test(item.sha256)) {
-                    shaMap[item.name] = item.sha256.toLowerCase();
-                  }
-                }
-              }
-            } catch {
-              // fall back to SHA256SUMS.txt
-            }
-          }
-        }
-        if (
-          Object.keys(shaMap).length === 0 &&
-          sumsAsset &&
-          isAllowedGithubDownloadUrl(sumsAsset.browser_download_url)
-        ) {
-          const sumsText = await fetchTextWithTimeout(sumsAsset.browser_download_url, sumsAsset.url);
-          if (sumsText) {
-            shaMap = parseSha256Sums(sumsText);
-          }
-        }
+      if (release) {
+        shaMap = await loadReleaseShaMap(release, 'desktop-manifest.json');
+      }
+      if (androidRelease) {
+        androidShaMap = await loadReleaseShaMap(androidRelease, 'android-manifest.json');
       }
     } else if (releasesRes.status === 404) {
       error = null; // Repository exists without releases yet or hasn't been pushed yet
@@ -554,6 +620,8 @@ export async function getCachedGithubRepoState(
     fetchedAt: now,
     release,
     shaMap,
+    androidRelease,
+    androidShaMap,
     latestCommitSha,
     latestCommitMessage,
     latestCommitDate,
@@ -607,6 +675,51 @@ export async function buildDesktopUpdateManifest(
     assetName: asset?.name || null,
     fileSize: asset?.size || null,
     sha256: asset ? state.shaMap[asset.name] || null : null,
+    publishedAt: release?.published_at || null,
+    checkedAt: state.fetchedAt,
+    error: state.error,
+  };
+}
+
+export async function buildAndroidUpdateManifest(
+  rawRepo: string,
+  currentVersion: string | null,
+  forceRefresh = false
+): Promise<AndroidUpdateManifest> {
+  const repo = normalizeGithubRepo(rawRepo);
+  const state = await getCachedGithubRepoState(repo, forceRefresh);
+  const release = state.androidRelease;
+  const asset = release?.assets ? selectAndroidReleaseAsset(release.assets) : null;
+  const hasDirectApk = Boolean(asset && isAllowedGithubDownloadUrl(asset.browser_download_url));
+  const releaseVersion = release ? extractSemverFromTag(release.tag_name) : ANDROID_APP_VERSION;
+  const latestVersion = hasDirectApk
+    ? releaseVersion
+    : compareSemver(releaseVersion, ANDROID_APP_VERSION) >= 0
+      ? releaseVersion
+      : ANDROID_APP_VERSION;
+
+  const updateAvailable = Boolean(
+    currentVersion &&
+      hasDirectApk &&
+      compareSemver(releaseVersion, currentVersion) > 0
+  );
+
+  return {
+    serverVersion: RELAYNAS_SERVER_VERSION,
+    androidAppVersion: ANDROID_APP_VERSION,
+    githubRepo: repo,
+    currentVersion,
+    latestVersion,
+    updateAvailable,
+    hasPrebuiltApk: hasDirectApk,
+    releaseTag: release?.tag_name || null,
+    releaseUrl: release?.html_url || `https://github.com/${repo}/releases`,
+    downloadUrl: hasDirectApk ? '/api/android/download-release' : null,
+    directGithubUrl: hasDirectApk && asset ? asset.browser_download_url : null,
+    apiAssetUrl: hasDirectApk && asset?.url ? asset.url : null,
+    assetName: asset?.name || null,
+    fileSize: asset?.size || null,
+    sha256: asset ? state.androidShaMap[asset.name] || null : null,
     publishedAt: release?.published_at || null,
     checkedAt: state.fetchedAt,
     error: state.error,

@@ -54,6 +54,7 @@ import {
   Copy,
   Image as ImageIcon,
   User,
+  Smartphone,
 } from 'lucide-react';
 import {
   DEFAULT_MEMBER_PERMISSIONS,
@@ -121,6 +122,13 @@ import {
   openRustAppDirectory,
   openRustConfigLocation,
 } from '../client/desktopBridge';
+import {
+  getPwaInstallState,
+  isAndroidDevice,
+  isAndroidNativeApp,
+  subscribePwaInstallState,
+  triggerPwaInstall,
+} from '../client/pwaInstall';
 import type { ClientAppearancePrefs, ClientColorScheme } from '../client/theme';
 import type { ResolvedWorkspaceAppearance } from '../shared/appearance';
 import type { MicStatus, PeerDiagnostics, VoiceAudioSettings } from '../client/voiceEngine';
@@ -658,6 +666,17 @@ export function ChatWorkspace({
   const [showMembers, setShowMembers] = useState(
     () => typeof window === 'undefined' || window.innerWidth >= 1280
   );
+  useEffect(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    const mq = window.matchMedia('(max-width: 1279px)');
+    const handleChange = (e: MediaQueryListEvent) => {
+      if (e.matches) {
+        setShowMembers(false);
+      }
+    };
+    mq.addEventListener('change', handleChange);
+    return () => mq.removeEventListener('change', handleChange);
+  }, []);
   const [showMediaDrawer, setShowMediaDrawer] = useState(false);
   const [mediaRefreshKey, setMediaRefreshKey] = useState(0);
   const [uploadProgress, setUploadProgress] = useState<UploadProgressInfo | null>(null);
@@ -699,6 +718,13 @@ export function ChatWorkspace({
 
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showDesktopAppModal, setShowDesktopAppModal] = useState(false);
+  const [pwaInstallState, setPwaInstallState] = useState(() => getPwaInstallState());
+
+  useEffect(() => {
+    return subscribePwaInstallState(() => {
+      setPwaInstallState(getPwaInstallState());
+    });
+  }, []);
   const [profileModalUserId, setProfileModalUserId] = useState<string | null>(null);
   const [activeMention, setActiveMention] = useState<ActiveMentionMatch | null>(null);
   const [mentionIndex, setMentionIndex] = useState(0);
@@ -2492,7 +2518,7 @@ export function ChatWorkspace({
   return (
     <div
       data-message-layout={messageLayout}
-      className="relative h-screen w-full flex bg-[var(--rn-bg-main)] text-[var(--rn-text-primary)] overflow-hidden"
+      className="relative h-[100dvh] w-full flex bg-[var(--rn-bg-main)] text-[var(--rn-text-primary)] overflow-hidden"
     >
       <WallpaperBackdrop
         url={activeWallpaperUrl}
@@ -2666,18 +2692,23 @@ export function ChatWorkspace({
             )}
           </div>
 
-          {/* Native Desktop App Option (Available to all users) */}
+          {/* Native Desktop & Android Apps Option (Available to all users) */}
           <button
             type="button"
             onClick={() => {
               setShowDesktopAppModal(true);
               setMobileNavOpen(false);
             }}
-            title="Get RelayNAS Native Desktop App (Windows, macOS, Linux)"
-            aria-label="Download native desktop app"
+            title="Get RelayNAS Desktop & Android Apps (Windows, macOS, Linux, Android)"
+            aria-label="Download Desktop or Android app"
+            data-testid="open-apps-modal-btn"
             className="w-11 h-11 rn-radius-lg bg-[var(--rn-bg-surface)] hover:bg-[var(--rn-bg-elevated)] border border-[var(--rn-border)] text-[var(--rn-text-secondary)] hover:text-[var(--rn-text-primary)] flex items-center justify-center transition-colors shrink-0"
           >
-            <Monitor className="w-4 h-4" />
+            {isAndroidDevice() ? (
+              <Smartphone className="w-4 h-4" />
+            ) : (
+              <Monitor className="w-4 h-4" />
+            )}
           </button>
 
           {/* Admin Console Switch (Always available to Admin users!) */}
@@ -3574,8 +3605,12 @@ export function ChatWorkspace({
                     }}
                     className="w-full py-1.5 rounded-lg bg-[var(--rn-bg-main)] hover:bg-[var(--rn-hover)] border border-[var(--rn-border)] text-[11px] font-medium text-[var(--rn-accent)] flex items-center justify-center gap-1.5"
                   >
-                    <Monitor className="w-3.5 h-3.5" />
-                    <span>Get Native Desktop App</span>
+                    {isAndroidDevice() ? (
+                      <Smartphone className="w-3.5 h-3.5" />
+                    ) : (
+                      <Monitor className="w-3.5 h-3.5" />
+                    )}
+                    <span>Get Desktop &amp; Android Apps</span>
                   </button>
                 </div>
               </div>
@@ -3650,13 +3685,13 @@ export function ChatWorkspace({
       {/* Main Chat Column */}
       <main className="relative z-10 flex-1 flex flex-col min-w-0 rn-panel-main">
         {/* Top Header */}
-        <header className="h-14 px-4 sm:px-6 border-b border-[var(--rn-border)] rn-panel-surface flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
+        <header className="min-h-14 rn-safe-top px-3 sm:px-6 border-b border-[var(--rn-border)] rn-panel-surface flex items-center justify-between gap-2 sm:gap-4 shrink-0">
+          <div className="flex items-center gap-2 sm:gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileNavOpen(true)}
               aria-label="Open server and channel menu"
-              className="p-2 -ml-2 rounded-lg text-[var(--rn-text-muted)] hover:text-[var(--rn-text-primary)] md:hidden"
+              className="p-2 -ml-1.5 rounded-lg text-[var(--rn-text-muted)] hover:text-[var(--rn-text-primary)] md:hidden shrink-0"
             >
               <Menu className="w-5 h-5" />
             </button>
@@ -3791,7 +3826,21 @@ export function ChatWorkspace({
             )}
           </div>
 
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          <div className="flex items-center gap-1.5 sm:gap-3 shrink-0">
+            {/* In-App 1-Tap PWA Install button (auto-hides in standalone/native Android mode) */}
+            {pwaInstallState.canInstall && !pwaInstallState.isInstalled && !isAndroidNativeApp() && (
+              <button
+                type="button"
+                onClick={() => void triggerPwaInstall()}
+                aria-label="Install RelayNAS app"
+                data-testid="header-pwa-install-btn"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-[var(--rn-accent)] hover:bg-[var(--rn-accent-hover)] text-white text-xs font-semibold shrink-0"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Install App</span>
+              </button>
+            )}
+
             {/* Client-side decrypted message search */}
             {(navMode === 'dms'
               ? Boolean(activeDmThread)
@@ -5311,7 +5360,7 @@ export function ChatWorkspace({
             )}
 
             {/* Encrypted Composer */}
-            <form onSubmit={handleSendMessage} className="px-4 sm:px-6 pb-4 pt-1 shrink-0 relative">
+            <form onSubmit={handleSendMessage} className="px-3 sm:px-6 rn-safe-bottom pt-1 shrink-0 relative">
               {activeMention && mentionSuggestions.length > 0 && (
                 <MentionAutocomplete
                   suggestions={mentionSuggestions}
@@ -5329,7 +5378,7 @@ export function ChatWorkspace({
                   role="dialog"
                   aria-label="Text formatting guide"
                   data-testid="formatting-helper-popover"
-                  className="absolute bottom-full left-4 sm:left-6 mb-2 z-30 w-80 sm:w-96 rounded-xl bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] shadow-2xl overflow-hidden"
+                  className="absolute bottom-full left-3 sm:left-6 mb-2 z-30 w-[calc(100vw-1.5rem)] max-w-sm sm:w-96 rounded-xl bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] shadow-2xl overflow-hidden"
                 >
                   <div className="px-3.5 py-2.5 border-b border-[var(--rn-border)] flex items-center justify-between gap-2 bg-[var(--rn-bg-sidebar)]">
                     <span className="text-xs font-semibold text-[var(--rn-text-primary)] flex items-center gap-1.5">
@@ -5549,10 +5598,10 @@ export function ChatWorkspace({
                       : !canSendInActiveChannel || !activeChannel)
                   }
                   aria-label="Send encrypted message"
-                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[var(--rn-accent)] hover:bg-[var(--rn-accent-hover)] disabled:opacity-40 text-xs font-medium text-white shrink-0 whitespace-nowrap"
+                  className="inline-flex items-center justify-center gap-1.5 px-2.5 sm:px-3.5 py-2 sm:py-1.5 rounded-lg bg-[var(--rn-accent)] hover:bg-[var(--rn-accent-hover)] disabled:opacity-40 text-xs font-medium text-white shrink-0 whitespace-nowrap"
                 >
                   <Send className="w-3.5 h-3.5" />
-                  <span>Send</span>
+                  <span className="hidden sm:inline">Send</span>
                 </button>
               </div>
               {(navMode === 'dms'

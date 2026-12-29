@@ -79,6 +79,7 @@ import { AuthScreen, type ReauthNotice } from './components/AuthScreen';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { AdminDashboard } from './components/AdminDashboard';
 import { DesktopUpdateBanner } from './components/DesktopUpdateBanner';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { shouldAllowNativeContextMenu } from './shared/contextMenu';
 
 export default function App() {
@@ -2132,7 +2133,7 @@ export default function App() {
 
   if (bootLoading) {
     return (
-      <div className="min-h-screen bg-[var(--rn-bg-main)] flex items-center justify-center text-sm text-[var(--rn-text-muted)]">
+      <div className="min-h-[100dvh] bg-[var(--rn-bg-main)] flex items-center justify-center text-sm text-[var(--rn-text-muted)]">
         Connecting to RelayNAS...
       </div>
     );
@@ -2155,6 +2156,7 @@ export default function App() {
           }}
         />
         <DesktopUpdateBanner />
+        <OfflineIndicator />
       </>
     );
   }
@@ -2172,6 +2174,7 @@ export default function App() {
           onServersChanged={fetchServers}
         />
         <DesktopUpdateBanner />
+        <OfflineIndicator />
       </>
     );
   }
@@ -2270,6 +2273,7 @@ export default function App() {
         onLogout={handleLogout}
       />
       <DesktopUpdateBanner />
+      <OfflineIndicator />
     </>
   );
 }

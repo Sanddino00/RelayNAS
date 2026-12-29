@@ -130,6 +130,12 @@ import {
   normalizeDesktopServerUrl,
 } from './src/server/desktopTemplates';
 import {
+  ANDROID_APP_VERSION,
+  generateAndroidArchiveEntries,
+  generateAndroidBundleFiles,
+  getAndroidZipFilename,
+} from './src/server/androidTemplates';
+import {
   hashPassword,
   verifyPassword,
   generateSessionToken,
@@ -174,6 +180,7 @@ import {
 } from './src/server/truenasTemplates';
 import {
   DEFAULT_GITHUB_REPO,
+  buildAndroidUpdateManifest,
   buildDesktopUpdateManifest,
   buildServerUpdateStatus,
   clearUpdateCache,
@@ -7072,6 +7079,159 @@ app.get('/api/desktop/download-release', async (req, res) => {
     if (!res.headersSent) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Unable to stream desktop release binary.',
+      });
+    } else {
+      res.end();
+    }
+  }
+});
+
+// Native Android App (Kotlin/Gradle project preview & ZIP download + GitHub Release APK auto-update proxy)
+app.get('/api/android/files', requireAuth, (req: AuthedRequest, res) => {
+  const fallbackUrl =
+    ctx.config.cloudflareTunnelUrl || `http://localhost:${ctx.config.hostPort || PORT}`;
+  try {
+    const serverUrl = normalizeDesktopServerUrl(req.query.serverUrl, fallbackUrl);
+    const files = generateAndroidBundleFiles(serverUrl);
+    res.json({
+      version: ANDROID_APP_VERSION,
+      zipName: getAndroidZipFilename(),
+      serverUrl,
+      defaultTunnelUrl: ctx.config.cloudflareTunnelUrl || '',
+      files,
+    });
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Invalid server URL.',
+    });
+  }
+});
+
+app.get('/api/android/bundle.zip', requireAuth, (req: AuthedRequest, res) => {
+  const fallbackUrl =
+    ctx.config.cloudflareTunnelUrl || `http://localhost:${ctx.config.hostPort || PORT}`;
+  let serverUrl: string;
+  try {
+    serverUrl = normalizeDesktopServerUrl(req.query.serverUrl, fallbackUrl);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : 'Invalid server URL.',
+    });
+    return;
+  }
+
+  const entries = generateAndroidArchiveEntries(serverUrl);
+  const zipName = getAndroidZipFilename();
+  res.setHeader('Content-Type', 'application/zip');
+  res.setHeader('Content-Disposition', `attachment; filename="${zipName}"`);
+
+  const archive = new ZipArchiveCtor({ zlib: { level: 9 } });
+  archive.on('error', (err: Error) => {
+    if (!res.headersSent) {
+      res.status(500).json({ error: err.message });
+    }
+  });
+  archive.pipe(res);
+
+  for (const entry of entries) {
+    archive.append(entry.data, {
+      name: entry.path,
+      mode: entry.executable ? 0o755 : 0o644,
+    });
+  }
+
+  void archive.finalize();
+});
+
+app.get('/api/android/update-manifest', async (req, res) => {
+  const rawCurrent =
+    typeof req.query.currentVersion === 'string' ? req.query.currentVersion.trim().slice(0, 32) : null;
+  const forceRefresh = req.query.force === '1' || req.query.force === 'true';
+  try {
+    const repo = ctx.config.githubRepo || DEFAULT_GITHUB_REPO;
+    const manifest = await buildAndroidUpdateManifest(repo, rawCurrent || null, forceRefresh);
+    res.json(manifest);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to fetch Android update manifest.',
+    });
+  }
+});
+
+app.get('/api/android/download-release', async (_req, res) => {
+  try {
+    const repo = ctx.config.githubRepo || DEFAULT_GITHUB_REPO;
+    let manifest = await buildAndroidUpdateManifest(repo, null, false);
+    if (!manifest.hasPrebuiltApk || !manifest.directGithubUrl || !isAllowedGithubDownloadUrl(manifest.directGithubUrl)) {
+      manifest = await buildAndroidUpdateManifest(repo, null, true);
+    }
+    if (!manifest.hasPrebuiltApk || !manifest.directGithubUrl || !isAllowedGithubDownloadUrl(manifest.directGithubUrl)) {
+      res.status(404).json({
+        error: 'No pre-built Android APK is published on GitHub yet. Push to GitHub or trigger the Build Android APK workflow first.',
+      });
+      return;
+    }
+
+    const userAgent = `RelayNAS-Server/${manifest.serverVersion}`;
+    const envToken = process.env.GITHUB_TOKEN?.trim() || null;
+    let download = await fetchVerifiedGithubReleaseResponse({
+      browserDownloadUrl: manifest.directGithubUrl,
+      apiAssetUrl: manifest.apiAssetUrl || null,
+      userAgent,
+      githubToken: envToken,
+    });
+
+    if (!download.ok) {
+      const refreshed = await buildAndroidUpdateManifest(repo, null, true);
+      if (refreshed.hasPrebuiltApk && refreshed.directGithubUrl && isAllowedGithubDownloadUrl(refreshed.directGithubUrl)) {
+        manifest = refreshed;
+        download = await fetchVerifiedGithubReleaseResponse({
+          browserDownloadUrl: refreshed.directGithubUrl,
+          apiAssetUrl: refreshed.apiAssetUrl || null,
+          userAgent,
+          githubToken: envToken,
+        });
+      }
+    }
+
+    if (!download.ok || !download.response || !download.response.body) {
+      const errMsg = download.error || 'Unable to download Android APK from GitHub.';
+      console.warn(`[RelayNAS] Android APK release proxy failed: ${errMsg}`);
+      res.status(502).json({ error: errMsg });
+      return;
+    }
+
+    const upstream = download.response;
+    const upstreamBody = download.response.body;
+    res.setHeader('Content-Type', 'application/vnd.android.package-archive');
+    res.setHeader('Content-Disposition', 'attachment; filename="RelayNAS-Android.apk"');
+    if (manifest.sha256) {
+      res.setHeader('X-RelayNAS-SHA256', manifest.sha256);
+    }
+    const contentLength = upstream.headers.get('content-length');
+    if (contentLength) {
+      res.setHeader('Content-Length', contentLength);
+    }
+
+    const reader = upstreamBody.getReader();
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (value) {
+          if (!res.write(Buffer.from(value))) {
+            await new Promise<void>((resolve) => res.once('drain', resolve));
+          }
+        }
+      }
+      res.end();
+    } finally {
+      reader.releaseLock();
+    }
+  } catch (err) {
+    if (!res.headersSent) {
+      res.status(500).json({
+        error: err instanceof Error ? err.message : 'Unable to stream Android APK release.',
       });
     } else {
       res.end();
