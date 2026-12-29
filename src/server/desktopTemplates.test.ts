@@ -151,10 +151,13 @@ test('generateDesktopArchiveEntries builds pure Rust native GUI apps by default 
       mainRs.data.includes('WindowEvent::Moved') &&
       mainRs.data.includes('capture_window_bounds') &&
       !mainRs.data.includes('\r') &&
-      mainRs.data.includes('.join("\\r\\n")') &&
-      mainRs.data.includes('r#"tasklist /FI "PID eq %RELAYNAS_PID%" 2>NUL | find /I "%RELAYNAS_PID%" >NUL"#') &&
-      mainRs.data.includes('.arg("/C")') &&
-      mainRs.data.includes('.arg(&script_path)') &&
+      mainRs.data.includes('--relaynas-apply-update') &&
+      mainRs.data.includes('fn run_dedicated_update_helper()') &&
+      mainRs.data.includes('fn wait_for_parent_process_exit(parent_pid: u32)') &&
+      mainRs.data.includes('fn cleanup_leftover_update_files()') &&
+      mainRs.data.includes('fn ensure_updater_helper_installed() -> Option<PathBuf>') &&
+      mainRs.data.includes('cfg_dir.join("RelayNAS-Updater.exe")') &&
+      mainRs.data.includes('DETACHED_PROCESS') &&
       mainRs.data.includes('webview_builder.build_gtk(vbox)?') &&
       mainRs.data.includes('webview_builder.build(&window)?')
   );
@@ -227,7 +230,7 @@ test('generateDesktopBundleFiles preserves hardened Electron and Tauri v2 source
 });
 
 test('Rust desktop app opens first-run setup when serverUrl is placeholder, missing, or deleted and updates allowed origin dynamically', () => {
-  assert.equal(DESKTOP_SHELL_VERSION, '2.5.2');
+  assert.equal(DESKTOP_SHELL_VERSION, '2.5.3');
 
   const rustPlaceholder = generateDesktopArchiveEntries('https://chat.yourdomain.com', 'rust', 'windows');
   const mainRsEntry = rustPlaceholder.find((e) => e.path === 'src/main.rs');

@@ -1,6 +1,6 @@
 import { generateRelayNasIco, generateRelayNasIconPng, RELAYNAS_ICON_SVG } from './desktopIcon';
 
-export const DESKTOP_SHELL_VERSION = '2.5.2';
+export const DESKTOP_SHELL_VERSION = '2.5.3';
 
 export type DesktopEngine = 'rust' | 'ready' | 'electron' | 'tauri';
 export type DesktopPlatform = 'windows' | 'macos' | 'linux';
@@ -1790,8 +1790,19 @@ fn normalize_user_server_input(raw: &str) -> Option<Url> {
     Some(parsed)
 }
 
+fn user_config_dir() -> Option<PathBuf> {
+    let dir = dirs::config_dir().map(|d| d.join("RelayNAS"))?;
+    let _ = fs::create_dir_all(&dir);
+    Some(dir)
+}
+
 fn user_config_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("RelayNAS").join("server-config.json"))
+    user_config_dir().map(|d| d.join("server-config.json"))
+}
+
+#[cfg(target_os = "windows")]
+fn updater_helper_path() -> Option<PathBuf> {
+    user_config_dir().map(|d| d.join("RelayNAS-Updater.exe"))
 }
 
 fn webview_data_dir() -> Option<PathBuf> {
@@ -2160,49 +2171,209 @@ fn download_and_stage_update(server_url: &str, manifest: &UpdateManifestResponse
 }
 
 #[cfg(target_os = "windows")]
+fn wait_for_parent_process_exit(parent_pid: u32) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+
+    const PROCESS_SYNCHRONIZE_ACCESS: u32 = 0x0010_0000;
+    if parent_pid == 0 {
+        return;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_SYNCHRONIZE_ACCESS, 0, parent_pid);
+        if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
+            let _ = WaitForSingleObject(handle, 20_000);
+            CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn wait_for_parent_process_exit(_parent_pid: u32) {
+    thread::sleep(Duration::from_millis(500));
+}
+
+fn run_dedicated_update_helper() {
+    let parent_pid: u32 = std::env::var("RELAYNAS_UPDATE_PID")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0);
+    let Some(target_raw) = std::env::var_os("RELAYNAS_UPDATE_TARGET") else {
+        return;
+    };
+    let Some(source_raw) = std::env::var_os("RELAYNAS_UPDATE_SOURCE") else {
+        return;
+    };
+
+    let target = PathBuf::from(target_raw);
+    let source = PathBuf::from(source_raw);
+
+    // Safety check: only allow swapping a staged .new binary within the exact same folder as target.
+    let same_dir = target.parent().is_some() && target.parent() == source.parent();
+    let valid_staged_name = source
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|n| n.ends_with(".new"))
+        .unwrap_or(false);
+    if !same_dir || !valid_staged_name || !source.is_file() {
+        return;
+    }
+
+    wait_for_parent_process_exit(parent_pid);
+    thread::sleep(Duration::from_millis(350));
+
+    let backup = PathBuf::from(format!("{}.old", target.to_string_lossy()));
+    let mut swapped = false;
+
+    for attempt in 0..40 {
+        let _ = fs::remove_file(&backup);
+
+        let moved_old = if target.exists() {
+            fs::rename(&target, &backup).is_ok()
+        } else {
+            true
+        };
+
+        if moved_old {
+            if fs::rename(&source, &target).is_ok() {
+                let _ = fs::remove_file(&backup);
+                swapped = true;
+                break;
+            }
+            // Restore original executable if moving the new binary failed
+            if backup.exists() && !target.exists() {
+                let _ = fs::rename(&backup, &target);
+            }
+        } else if attempt >= 10 {
+            if fs::copy(&source, &target).is_ok() {
+                let _ = fs::remove_file(&source);
+                swapped = true;
+                break;
+            }
+        }
+
+        thread::sleep(Duration::from_millis(500));
+    }
+
+    if !swapped {
+        let log_dir = user_config_dir().unwrap_or_else(std::env::temp_dir);
+        let log_path = log_dir.join("updater.log");
+        let _ = fs::write(
+            &log_path,
+            format!(
+                "RelayNAS update helper could not replace {} with {} after 40 attempts.\\n",
+                target.display(),
+                source.display()
+            ),
+        );
+    }
+
+    let launch_dir = user_config_dir().unwrap_or_else(std::env::temp_dir);
+    let relaunch_path = if target.exists() { &target } else { &source };
+    let mut cmd = std::process::Command::new(relaunch_path);
+    cmd.current_dir(&launch_dir)
+        .env_remove("RELAYNAS_UPDATE_PID")
+        .env_remove("RELAYNAS_UPDATE_TARGET")
+        .env_remove("RELAYNAS_UPDATE_SOURCE")
+        .arg("--relaynas-post-update");
+    let _ = cmd.spawn();
+}
+
+#[cfg(target_os = "windows")]
+fn ensure_updater_helper_installed() -> Option<PathBuf> {
+    let cfg_dir = user_config_dir()?;
+    let helper_path = cfg_dir.join("RelayNAS-Updater.exe");
+    let version_path = cfg_dir.join("updater-version.txt");
+    let current_exe = std::env::current_exe().ok()?;
+
+    if current_exe == helper_path {
+        return Some(helper_path);
+    }
+
+    let installed_version = fs::read_to_string(&version_path).unwrap_or_default();
+    let needs_sync = !helper_path.is_file() || installed_version.trim() != DESKTOP_VERSION;
+    if needs_sync {
+        let tmp_path = cfg_dir.join("RelayNAS-Updater.exe.tmp");
+        if fs::copy(&current_exe, &tmp_path).is_ok() {
+            let _ = fs::remove_file(&helper_path);
+            if fs::rename(&tmp_path, &helper_path).is_ok() {
+                let _ = fs::write(&version_path, DESKTOP_VERSION);
+            } else {
+                let _ = fs::remove_file(&tmp_path);
+            }
+        }
+    }
+
+    if helper_path.is_file() {
+        Some(helper_path)
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn ensure_updater_helper_installed() -> Option<PathBuf> {
+    None
+}
+
+fn cleanup_leftover_update_files() {
+    if let Ok(current_exe) = std::env::current_exe() {
+        let old_backup = PathBuf::from(format!("{}.old", current_exe.to_string_lossy()));
+        if old_backup.exists() {
+            let _ = fs::remove_file(&old_backup);
+        }
+    }
+    // Keep the permanent RelayNAS-Updater.exe in the config folder up to date,
+    // and clean up only legacy temporary updater files in %TEMP%.
+    let _ = ensure_updater_helper_installed();
+    if let Ok(entries) = fs::read_dir(std::env::temp_dir()) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(s) = name.to_str() {
+                let is_old_temp_helper = (s.starts_with("RelayNAS-Updater-") && s.ends_with(".exe"))
+                    || (s.starts_with("relaynas-update-") && s.ends_with(".cmd"));
+                if is_old_temp_helper {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn launch_swap_and_restart(staged_path: &PathBuf) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
     let current_exe = std::env::current_exe().map_err(|e| format!("Unable to locate executable: {e}"))?;
     let pid = std::process::id();
-    let script_path = std::env::temp_dir().join(format!("relaynas-update-{pid}.cmd"));
-    let script = [
-        r#"@echo off"#,
-        r#"setlocal"#,
-        r#"set /a tries=0"#,
-        r#":waitloop"#,
-        r#"set /a tries+=1"#,
-        r#"if %tries% GTR 30 goto do_swap"#,
-        r#"tasklist /FI "PID eq %RELAYNAS_PID%" 2>NUL | find /I "%RELAYNAS_PID%" >NUL"#,
-        r#"if not errorlevel 1 ("#,
-        r#"  ping -n 2 127.0.0.1 >NUL"#,
-        r#"  goto waitloop"#,
-        r#")"#,
-        r#":do_swap"#,
-        r#"move /Y "%RELAYNAS_NEW_EXE%" "%RELAYNAS_OLD_EXE%" >NUL"#,
-        r#"if errorlevel 1 ("#,
-        r#"  ping -n 2 127.0.0.1 >NUL"#,
-        r#"  move /Y "%RELAYNAS_NEW_EXE%" "%RELAYNAS_OLD_EXE%" >NUL"#,
-        r#")"#,
-        r#"start "" /D "%TEMP%" "%RELAYNAS_OLD_EXE%""#,
-        r#"del "%~f0" >NUL 2>&1"#,
-        r#""#,
-    ]
-    .join("\\r\\n");
+    let work_dir = user_config_dir().unwrap_or_else(std::env::temp_dir);
+    let helper_path = ensure_updater_helper_installed()
+        .or_else(updater_helper_path)
+        .ok_or_else(|| "Unable to locate RelayNAS config folder for updater helper.".to_string())?;
 
-    fs::write(&script_path, script).map_err(|e| format!("Unable to write updater helper: {e}"))?;
+    if !helper_path.is_file() {
+        fs::copy(&current_exe, &helper_path)
+            .map_err(|e| format!("Unable to install updater helper in config folder: {e}"))?;
+    }
 
-    std::process::Command::new("cmd")
-        .arg("/C")
-        .arg(&script_path)
-        .env("RELAYNAS_PID", pid.to_string())
-        .env("RELAYNAS_OLD_EXE", current_exe.as_os_str())
-        .env("RELAYNAS_NEW_EXE", staged_path.as_os_str())
-        .creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NO_WINDOW)
-        .spawn()
-        .map_err(|e| format!("Failed to start updater helper: {e}"))?;
+    let spawn_with_flags = |flags: u32| {
+        std::process::Command::new(&helper_path)
+            .arg("--relaynas-apply-update")
+            .current_dir(&work_dir)
+            .env("RELAYNAS_UPDATE_PID", pid.to_string())
+            .env("RELAYNAS_UPDATE_TARGET", current_exe.as_os_str())
+            .env("RELAYNAS_UPDATE_SOURCE", staged_path.as_os_str())
+            .creation_flags(flags)
+            .spawn()
+    };
+
+    if spawn_with_flags(CREATE_BREAKAWAY_FROM_JOB | DETACHED_PROCESS | CREATE_NO_WINDOW).is_err() {
+        spawn_with_flags(DETACHED_PROCESS | CREATE_NO_WINDOW)
+            .map_err(|e| format!("Failed to start dedicated updater helper: {e}"))?;
+    }
 
     Ok(())
 }
@@ -2437,6 +2608,16 @@ fn dispatch_update_status_js(webview: &wry::WebView, status: &UpdateStatusEvent)
 }
 
 fn main() -> wry::Result<()> {
+    // 0. If invoked as the dedicated background updater helper, perform the atomic binary swap
+    //    and relaunch the updated app without initializing any window, WebView2, or job object.
+    if std::env::args().any(|a| a == "--relaynas-apply-update") {
+        run_dedicated_update_helper();
+        return Ok(());
+    }
+
+    // Best-effort cleanup of previous .old backups and temporary updater helpers.
+    cleanup_leftover_update_files();
+
     // 1. Bind all future child processes (WebView2/msedgewebview2.exe) to a Windows Job Object
     //    so zero background processes remain when RelayNAS exits.
     let job_handle = attach_kill_on_close_job();
