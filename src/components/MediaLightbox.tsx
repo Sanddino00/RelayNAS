@@ -1,7 +1,13 @@
 import { useEffect, useState } from 'react';
-import { Download, Film, Image as ImageIcon, X, ZoomIn, ZoomOut } from 'lucide-react';
+import { Copy, Download, Film, Image as ImageIcon, X, ZoomIn, ZoomOut } from 'lucide-react';
 import type { AttachmentMeta } from '../shared/types';
-import { fetchAuthorizedBlob, formatBytesClient } from '../client/api';
+import { formatBytesClient } from '../client/api';
+import { copyTextToClipboard } from '../client/cryptoClient';
+import {
+  copyAttachmentImageToClipboard,
+  downloadAttachmentFile,
+} from '../client/imageClipboard';
+import { AppContextMenu, type AppContextMenuState } from './AppContextMenu';
 import { useAuthorizedMediaUrl } from './MediaAsset';
 
 interface MediaLightboxProps {
@@ -13,34 +19,83 @@ interface MediaLightboxProps {
 export function MediaLightbox({ attachment, token, onClose }: MediaLightboxProps) {
   const [zoomed, setZoomed] = useState(false);
   const [downloading, setDownloading] = useState(false);
+  const [copyFeedback, setCopyFeedback] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<AppContextMenuState | null>(null);
   const mediaUrl = useAuthorizedMediaUrl(`/api/attachments/${attachment.id}`, token);
   const isVideo = attachment.mimeType.startsWith('video/');
 
   useEffect(() => {
     function handleKey(e: KeyboardEvent) {
       if (e.key === 'Escape') {
+        if (contextMenu) {
+          setContextMenu(null);
+          return;
+        }
         onClose();
       }
     }
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [onClose]);
+  }, [onClose, contextMenu]);
 
   async function handleDownload() {
     setDownloading(true);
     try {
-      const blob = await fetchAuthorizedBlob(`/api/attachments/${attachment.id}`, token);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = attachment.originalName;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      await downloadAttachmentFile(attachment.id, attachment.originalName, token);
     } finally {
       setDownloading(false);
     }
+  }
+
+  async function handleCopyImage() {
+    const ok = await copyAttachmentImageToClipboard(attachment.id, token);
+    setCopyFeedback(ok ? 'Image copied to clipboard' : 'Clipboard image copy unavailable');
+    setTimeout(() => setCopyFeedback(null), 2200);
+  }
+
+  function openMediaMenu(e: React.MouseEvent) {
+    e.preventDefault();
+    e.stopPropagation();
+    const items: AppContextMenuState['items'] = [];
+    if (!isVideo) {
+      items.push({
+        id: 'zoom',
+        label: zoomed ? 'Fit to Screen' : 'Zoom In',
+        icon: zoomed ? <ZoomOut className="w-3.5 h-3.5" /> : <ZoomIn className="w-3.5 h-3.5" />,
+        onSelect: () => setZoomed((z) => !z),
+      });
+      items.push({
+        id: 'copy-image',
+        label: 'Copy Image',
+        icon: <Copy className="w-3.5 h-3.5" />,
+        onSelect: () => void handleCopyImage(),
+      });
+    }
+    items.push({
+      id: 'download',
+      label: 'Save File',
+      icon: <Download className="w-3.5 h-3.5" />,
+      onSelect: () => void handleDownload(),
+    });
+    items.push({
+      id: 'copy-filename',
+      label: 'Copy Filename',
+      icon: <Copy className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        void copyTextToClipboard(attachment.originalName);
+        setCopyFeedback('Filename copied');
+        setTimeout(() => setCopyFeedback(null), 1800);
+      },
+    });
+    setContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      kind: 'media',
+      title: attachment.originalName,
+      subtitle: formatBytesClient(attachment.originalSize),
+      ariaLabel: `Media actions for ${attachment.originalName}`,
+      items,
+    });
   }
 
   return (
@@ -51,6 +106,7 @@ export function MediaLightbox({ attachment, token, onClose }: MediaLightboxProps
       aria-label={`Preview ${attachment.originalName}`}
       data-testid="media-lightbox"
       onClick={onClose}
+      onContextMenu={(e) => e.preventDefault()}
     >
       {/* Top Bar */}
       <div
@@ -68,6 +124,7 @@ export function MediaLightbox({ attachment, token, onClose }: MediaLightboxProps
             <p className="text-[11px] font-mono text-white/60 tabular-nums">
               {formatBytesClient(attachment.originalSize)} original ·{' '}
               {formatBytesClient(attachment.compressedSize)} gzipped on NAS
+              {copyFeedback ? ` · ${copyFeedback}` : ''}
             </p>
           </div>
         </div>
@@ -119,6 +176,7 @@ export function MediaLightbox({ attachment, token, onClose }: MediaLightboxProps
             controls
             autoPlay
             playsInline
+            onContextMenu={openMediaMenu}
             className="max-h-[80vh] max-w-full rounded-xl bg-black shadow-2xl"
           />
         ) : (
@@ -127,6 +185,7 @@ export function MediaLightbox({ attachment, token, onClose }: MediaLightboxProps
             alt={attachment.originalName}
             referrerPolicy="no-referrer"
             onClick={() => setZoomed((z) => !z)}
+            onContextMenu={openMediaMenu}
             className={`rounded-xl shadow-2xl transition-transform duration-200 cursor-zoom-in ${
               zoomed
                 ? 'max-w-none w-auto scale-125 cursor-zoom-out'
@@ -135,6 +194,11 @@ export function MediaLightbox({ attachment, token, onClose }: MediaLightboxProps
           />
         )}
       </div>
+
+      {contextMenu && (
+        <AppContextMenu {...contextMenu} onClose={() => setContextMenu(null)} />
+      )}
     </div>
   );
 }
+

@@ -79,8 +79,20 @@ import { AuthScreen, type ReauthNotice } from './components/AuthScreen';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { AdminDashboard } from './components/AdminDashboard';
 import { DesktopUpdateBanner } from './components/DesktopUpdateBanner';
+import { shouldAllowNativeContextMenu } from './shared/contextMenu';
 
 export default function App() {
+  // Suppress native browser / WebView2 context menu everywhere except editable text inputs
+  useEffect(() => {
+    const handleGlobalContextMenu = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      if (shouldAllowNativeContextMenu(e.target as HTMLElement | null)) return;
+      e.preventDefault();
+    };
+    document.addEventListener('contextmenu', handleGlobalContextMenu);
+    return () => document.removeEventListener('contextmenu', handleGlobalContextMenu);
+  }, []);
+
   // Client-based color scheme & appearance preferences stored locally on this PC
   const [theme, setTheme] = useState<ClientColorScheme>(() => loadClientTheme());
   const [appearancePrefs, setAppearancePrefs] = useState<ClientAppearancePrefs>(() =>

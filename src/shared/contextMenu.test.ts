@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   computeContextMenuPosition,
   QUICK_CONTEXT_EMOJIS,
+  shouldAllowNativeContextMenu,
   shouldIgnoreContextMenuTarget,
 } from './contextMenu';
 
@@ -55,3 +56,20 @@ test('shouldIgnoreContextMenuTarget preserves native menu for editable inputs', 
   assert.equal(shouldIgnoreContextMenuTarget(null), false);
   assert.ok(QUICK_CONTEXT_EMOJIS.length >= 5);
 });
+
+test('shouldAllowNativeContextMenu only permits editable text inputs and suppresses images/UI', () => {
+  assert.equal(shouldAllowNativeContextMenu({ tagName: 'TEXTAREA' }), true);
+  assert.equal(shouldAllowNativeContextMenu({ tagName: 'INPUT', type: 'text' }), true);
+  assert.equal(shouldAllowNativeContextMenu({ tagName: 'INPUT', type: 'search' }), true);
+  assert.equal(shouldAllowNativeContextMenu({ tagName: 'INPUT', type: 'password' }), true);
+  assert.equal(shouldAllowNativeContextMenu({ tagName: 'DIV', isContentEditable: true }), true);
+
+  assert.equal(shouldAllowNativeContextMenu({ tagName: 'IMG' }), false);
+  assert.equal(shouldAllowNativeContextMenu({ tagName: 'BUTTON' }), false);
+  assert.equal(shouldAllowNativeContextMenu({ tagName: 'DIV' }), false);
+  assert.equal(shouldAllowNativeContextMenu({ tagName: 'INPUT', type: 'checkbox' }), false);
+  assert.equal(shouldAllowNativeContextMenu({ tagName: 'INPUT', type: 'range' }), false);
+  assert.equal(shouldAllowNativeContextMenu({ tagName: 'INPUT', type: 'file' }), false);
+  assert.equal(shouldAllowNativeContextMenu(null), false);
+});
+

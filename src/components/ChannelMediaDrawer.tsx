@@ -1,14 +1,17 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Copy,
   Download,
   FileArchive,
   FileText,
   Film,
   FolderOpen,
   Image as ImageIcon,
+  Maximize2,
   Music,
   RefreshCw,
   Search,
+  User,
   X,
 } from 'lucide-react';
 import type { AttachmentMeta, ChannelMediaItem } from '../shared/types';
@@ -19,11 +22,16 @@ import {
   type ChannelMediaTab,
 } from '../shared/channelMedia';
 import {
-  fetchAuthorizedBlob,
   fetchChannelMedia,
   fetchDmMedia,
   formatBytesClient,
 } from '../client/api';
+import { copyTextToClipboard } from '../client/cryptoClient';
+import {
+  copyAttachmentImageToClipboard,
+  downloadAttachmentFile,
+} from '../client/imageClipboard';
+import { AppContextMenu, type AppContextMenuItem, type AppContextMenuState } from './AppContextMenu';
 import { useAuthorizedMediaUrl } from './MediaAsset';
 
 interface ChannelMediaDrawerProps {
@@ -51,16 +59,21 @@ function DrawerImageCard({
   token,
   onDownload,
   onPreview,
+  onContextMenu,
 }: {
   item: ChannelMediaItem;
   token: string;
   onDownload: () => void;
   onPreview: (url: string) => void;
+  onContextMenu: (e: React.MouseEvent, item: ChannelMediaItem) => void;
 }) {
   const url = useAuthorizedMediaUrl(`/api/attachments/${encodeURIComponent(item.id)}`, token);
 
   return (
-    <div className="rounded-lg bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] overflow-hidden flex flex-col group">
+    <div
+      onContextMenu={(e) => onContextMenu(e, item)}
+      className="rounded-lg bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] overflow-hidden flex flex-col group"
+    >
       <button
         type="button"
         onClick={() => {
@@ -120,6 +133,7 @@ export function ChannelMediaDrawer({
   const [tab, setTab] = useState<ChannelMediaTab>('all');
   const [query, setQuery] = useState('');
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [contextMenu, setContextMenu] = useState<AppContextMenuState | null>(null);
 
   const scopeKey = scope.kind === 'channel' ? `ch:${scope.channelId}` : `dm:${scope.threadId}`;
 
@@ -162,18 +176,7 @@ export function ChannelMediaDrawer({
     async (item: ChannelMediaItem) => {
       setDownloadingId(item.id);
       try {
-        const blob = await fetchAuthorizedBlob(
-          `/api/attachments/${encodeURIComponent(item.id)}`,
-          token
-        );
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = item.originalName;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        await downloadAttachmentFile(item.id, item.originalName, token);
       } catch {
         // Ignore transient download error
       } finally {
@@ -206,6 +209,63 @@ export function ChannelMediaDrawer({
       });
     },
     [scope, onPreviewMedia]
+  );
+
+  const openItemContextMenu = useCallback(
+    (e: React.MouseEvent, item: ChannelMediaItem) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const isImage = item.mimeType.startsWith('image/');
+      const isVideo = item.mimeType.startsWith('video/');
+      const menuItems: AppContextMenuItem[] = [];
+      if (isImage || isVideo) {
+        menuItems.push({
+          id: 'preview',
+          label: 'Open Fullscreen',
+          icon: <Maximize2 className="w-3.5 h-3.5" />,
+          onSelect: () => openMediaLightbox(item),
+        });
+      }
+      if (isImage) {
+        menuItems.push({
+          id: 'copy-image',
+          label: 'Copy Image',
+          icon: <ImageIcon className="w-3.5 h-3.5" />,
+          onSelect: () => void copyAttachmentImageToClipboard(item.id, token),
+        });
+      }
+      menuItems.push({
+        id: 'download',
+        label: 'Save File',
+        icon: <Download className="w-3.5 h-3.5" />,
+        onSelect: () => void triggerDownload(item),
+      });
+      menuItems.push({
+        id: 'copy-name',
+        label: 'Copy Filename',
+        icon: <Copy className="w-3.5 h-3.5" />,
+        onSelect: () => void copyTextToClipboard(item.originalName),
+      });
+      if (onOpenUserProfile) {
+        menuItems.push({ type: 'divider', id: 'div-uploader' });
+        menuItems.push({
+          id: 'view-uploader',
+          label: `View ${item.uploaderDisplayName}'s Profile`,
+          icon: <User className="w-3.5 h-3.5" />,
+          onSelect: () => onOpenUserProfile(item.uploaderId),
+        });
+      }
+      setContextMenu({
+        x: e.clientX,
+        y: e.clientY,
+        kind: 'media',
+        title: item.originalName,
+        subtitle: formatBytesClient(item.originalSize),
+        ariaLabel: `Media actions for ${item.originalName}`,
+        items: menuItems,
+      });
+    },
+    [openMediaLightbox, triggerDownload, token, onOpenUserProfile]
   );
 
   const tabs: Array<{ id: ChannelMediaTab; label: string; title: string; count: number }> = [
@@ -343,6 +403,7 @@ export function ChannelMediaDrawer({
                       token={token}
                       onDownload={() => void triggerDownload(item)}
                       onPreview={() => openMediaLightbox(item)}
+                      onContextMenu={openItemContextMenu}
                     />
                   ))}
                 </div>
@@ -371,6 +432,7 @@ export function ChannelMediaDrawer({
                     return (
                       <div
                         key={item.id}
+                        onContextMenu={(e) => openItemContextMenu(e, item)}
                         className="p-2.5 rounded-lg bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] flex items-center gap-2.5"
                       >
                         <button
@@ -452,6 +514,9 @@ export function ChannelMediaDrawer({
           {formatBytesClient(summary.totalOriginalBytes)} ({formatBytesClient(summary.totalCompressedBytes)} gz)
         </span>
       </div>
+      {contextMenu && (
+        <AppContextMenu {...contextMenu} onClose={() => setContextMenu(null)} />
+      )}
     </aside>
   );
 }

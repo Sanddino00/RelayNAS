@@ -49,6 +49,11 @@ import {
   Bot,
   Type,
   MessageSquarePlus,
+  ArrowDown,
+  AtSign,
+  Copy,
+  Image as ImageIcon,
+  User,
 } from 'lucide-react';
 import {
   DEFAULT_MEMBER_PERMISSIONS,
@@ -91,7 +96,6 @@ import { mergeRolePermissions, resolveEffectivePermissions } from '../server/per
 import {
   apiRequest,
   deleteStagedAttachment,
-  fetchAuthorizedBlob,
   formatBytesClient,
   uploadAttachments,
   UploadCancelledError,
@@ -153,9 +157,23 @@ import { FloatingStreamPlayer, type FloatingStreamEntry } from './FloatingStream
 import { PinnedMessagesDrawer } from './PinnedMessagesDrawer';
 import { MessageEditHistoryModal } from './MessageEditHistoryModal';
 import { MessageContextMenu } from './MessageContextMenu';
+import { AppContextMenu, type AppContextMenuItem, type AppContextMenuState } from './AppContextMenu';
 import { RetentionSelector } from './RetentionSelector';
 import { classifyComposerKeyAction } from '../shared/composerKeys';
 import { shouldIgnoreContextMenuTarget } from '../shared/contextMenu';
+import {
+  buildConversationScrollKey,
+  computeRestoredScrollTop,
+  isNearBottom,
+  loadChatScrollSnapshot,
+  saveChatScrollSnapshot,
+  shouldAutoScrollOnNewMessages,
+  type ChatScrollSnapshot,
+} from '../client/chatScroll';
+import {
+  copyAttachmentImageToClipboard,
+  downloadAttachmentFile,
+} from '../client/imageClipboard';
 import { extractClipboardFiles, type UploadProgressInfo } from '../shared/clipboardFiles';
 import { clampStreamVolume, DEFAULT_STREAM_VOLUME } from '../shared/voiceControls';
 
@@ -298,9 +316,15 @@ interface AttachmentCardProps {
   att: AttachmentMeta;
   token: string;
   onOpenLightbox: (att: AttachmentMeta) => void;
+  onMediaContextMenu?: (e: React.MouseEvent, att: AttachmentMeta) => void;
 }
 
-function AttachmentCard({ att, token, onOpenLightbox }: AttachmentCardProps) {
+function AttachmentCard({
+  att,
+  token,
+  onOpenLightbox,
+  onMediaContextMenu,
+}: AttachmentCardProps) {
   const [downloading, setDownloading] = useState(false);
   const kind = classifyAttachmentPreviewKind(att.mimeType);
   const shouldPreload = kind === 'image' || kind === 'video' || kind === 'audio';
@@ -312,15 +336,7 @@ function AttachmentCard({ att, token, onOpenLightbox }: AttachmentCardProps) {
   async function handleDownload() {
     setDownloading(true);
     try {
-      const blob = await fetchAuthorizedBlob(`/api/attachments/${att.id}`, token);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = att.originalName;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      await downloadAttachmentFile(att.id, att.originalName, token);
     } finally {
       setDownloading(false);
     }
@@ -332,7 +348,16 @@ function AttachmentCard({ att, token, onOpenLightbox }: AttachmentCardProps) {
       : 0;
 
   return (
-    <div className="mt-2 max-w-lg rounded-lg bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] overflow-hidden">
+    <div
+      onContextMenu={(e) => {
+        if (!onMediaContextMenu) return;
+        e.preventDefault();
+        e.stopPropagation();
+        onMediaContextMenu(e, att);
+      }}
+      data-testid={`attachment-card-${att.id}`}
+      className="mt-2 max-w-lg rounded-lg bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] overflow-hidden"
+    >
       {kind === 'image' && mediaUrl && (
         <button
           type="button"
@@ -702,9 +727,27 @@ export function ChatWorkspace({
     | null
   >(null);
 
+  const [appContextMenu, setAppContextMenu] = useState<AppContextMenuState | null>(null);
+  const [showJumpToLatest, setShowJumpToLatest] = useState(false);
+  const [unseenBelowCount, setUnseenBelowCount] = useState(0);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const composerInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const chatContentRef = useRef<HTMLDivElement | null>(null);
   const bottomRef = useRef<HTMLDivElement | null>(null);
+  const pinnedToBottomRef = useRef<boolean>(true);
+  const isProgrammaticScrollRef = useRef<boolean>(false);
+  const restoredConvKeyRef = useRef<string | null>(null);
+  const restoredAtMsRef = useRef<number>(0);
+  const latestScrollByConvRef = useRef<Map<string, ChatScrollSnapshot>>(new Map());
+  const scrollSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingScrollPersistRef = useRef<{ key: string; snapshot: ChatScrollSnapshot } | null>(null);
+  const lastMessageTailRef = useRef<{ convKey: string | null; lastId: string | null; count: number }>({
+    convKey: null,
+    lastId: null,
+    count: 0,
+  });
   const dragDepthRef = useRef(0);
   const uploadAbortRef = useRef<AbortController | null>(null);
 
@@ -909,12 +952,6 @@ export function ChatWorkspace({
   }, [dmMessages, activeDmKey]);
 
   useEffect(() => {
-    if (!searchQuery.trim()) {
-      bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-    }
-  }, [messages.length, dmMessages.length, activeChannelId, activeDmThreadId, navMode, searchQuery]);
-
-  useEffect(() => {
     setShowPinnedOnly(false);
     setStagedAttachments([]);
     setReplyTarget(null);
@@ -922,6 +959,8 @@ export function ChatWorkspace({
     setEditingDraft('');
     setSearchQuery('');
     setShowSearchBar(false);
+    setAppContextMenu(null);
+    setMessageContextMenu(null);
   }, [activeChannelId, activeDmThreadId, navMode]);
 
   async function openDmDirectory() {
@@ -1580,6 +1619,798 @@ export function ChatWorkspace({
 
   const totalUnreadDms = Object.values(unreadByDm).reduce((sum, n) => sum + n, 0);
 
+  // Persistent per-channel & per-DM chat scroll position tracking
+  const activeConversationKey = buildConversationScrollKey(
+    navMode,
+    activeChannelId,
+    activeDmThreadId,
+    activeChannel?.type === 'text'
+  );
+  const messagesMatchActive =
+    navMode === 'dms'
+      ? dmMessages.length === 0 || dmMessages[0].threadId === activeDmThreadId
+      : messages.length === 0 || messages[0].channelId === activeChannelId;
+  const activeMessageList = navMode === 'dms' ? visibleDmMessages : visibleChannelMessages;
+  const activeMessageCount = activeMessageList.length;
+  const activeFirstMsgId = activeMessageList[0]?.id ?? null;
+  const activeLastMsgId = activeMessageList[activeMessageCount - 1]?.id ?? null;
+  const activeLastMsgAuthorId = activeMessageList[activeMessageCount - 1]?.authorId ?? null;
+
+  function flushPendingScrollPersist() {
+    if (scrollSaveTimerRef.current) {
+      clearTimeout(scrollSaveTimerRef.current);
+      scrollSaveTimerRef.current = null;
+    }
+    const pending = pendingScrollPersistRef.current;
+    if (pending) {
+      pendingScrollPersistRef.current = null;
+      saveChatScrollSnapshot(pending.key, pending.snapshot);
+    }
+  }
+
+  function captureScrollSnapshotFromDom(container: HTMLDivElement): ChatScrollSnapshot {
+    const atBottom = isNearBottom(container.scrollTop, container.clientHeight, container.scrollHeight);
+    let anchorMessageId: string | null = null;
+    let anchorOffset = 0;
+
+    if (!atBottom) {
+      const articles = container.querySelectorAll<HTMLElement>('article[id^="msg-"]');
+      const threshold = container.scrollTop + 4;
+      for (let i = 0; i < articles.length; i++) {
+        const el = articles[i];
+        if (el.offsetTop + el.offsetHeight >= threshold) {
+          anchorMessageId = el.id.slice(4);
+          anchorOffset = el.offsetTop - container.scrollTop;
+          break;
+        }
+      }
+    }
+
+    return {
+      atBottom,
+      scrollTop: container.scrollTop,
+      anchorMessageId,
+      anchorOffset,
+      updatedAt: Date.now(),
+    };
+  }
+
+  function schedulePersistScroll(key: string, snapshot: ChatScrollSnapshot, immediate = false) {
+    latestScrollByConvRef.current.set(key, snapshot);
+    pendingScrollPersistRef.current = { key, snapshot };
+    if (immediate) {
+      flushPendingScrollPersist();
+      return;
+    }
+    if (scrollSaveTimerRef.current) {
+      clearTimeout(scrollSaveTimerRef.current);
+    }
+    scrollSaveTimerRef.current = setTimeout(() => {
+      flushPendingScrollPersist();
+    }, 110);
+  }
+
+  function setContainerScrollTopProgrammatic(
+    container: HTMLDivElement,
+    targetTop: number,
+    smooth = false
+  ) {
+    isProgrammaticScrollRef.current = true;
+    if (smooth) {
+      container.scrollTo({ top: targetTop, behavior: 'smooth' });
+      setTimeout(() => {
+        isProgrammaticScrollRef.current = false;
+      }, 360);
+    } else {
+      container.scrollTop = targetTop;
+      requestAnimationFrame(() => {
+        isProgrammaticScrollRef.current = false;
+      });
+    }
+  }
+
+  function handleChatViewportScroll() {
+    const container = chatScrollRef.current;
+    if (!container || isProgrammaticScrollRef.current) return;
+    if (!activeConversationKey || restoredConvKeyRef.current !== activeConversationKey) return;
+    if (trimmedSearch || showPinnedOnly) return;
+
+    const snapshot = captureScrollSnapshotFromDom(container);
+    pinnedToBottomRef.current = snapshot.atBottom;
+    setShowJumpToLatest(!snapshot.atBottom);
+    if (snapshot.atBottom) {
+      setUnseenBelowCount(0);
+    }
+    schedulePersistScroll(activeConversationKey, snapshot, false);
+  }
+
+  function jumpToLatestMessages() {
+    const container = chatScrollRef.current;
+    if (!container) return;
+    pinnedToBottomRef.current = true;
+    setShowJumpToLatest(false);
+    setUnseenBelowCount(0);
+    const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+    setContainerScrollTopProgrammatic(container, maxTop, true);
+    if (activeConversationKey) {
+      schedulePersistScroll(
+        activeConversationKey,
+        {
+          atBottom: true,
+          scrollTop: maxTop,
+          anchorMessageId: null,
+          anchorOffset: 0,
+          updatedAt: Date.now(),
+        },
+        true
+      );
+    }
+  }
+
+  // Flush pending scroll state on conversation switch, page unload, or unmount (e.g. switching to Admin Console)
+  useEffect(() => {
+    const handleUnload = () => flushPendingScrollPersist();
+    window.addEventListener('beforeunload', handleUnload);
+    return () => {
+      window.removeEventListener('beforeunload', handleUnload);
+      flushPendingScrollPersist();
+    };
+  }, []);
+
+  // Reset restoration marker whenever active conversation changes
+  useEffect(() => {
+    flushPendingScrollPersist();
+    restoredConvKeyRef.current = null;
+    setUnseenBelowCount(0);
+  }, [activeConversationKey]);
+
+  // Restore saved scroll position (or default to bottom) when a conversation's messages load,
+  // and handle incoming messages without yanking users who are reading earlier history.
+  useEffect(() => {
+    if (!activeConversationKey || !messagesMatchActive || trimmedSearch || showPinnedOnly) {
+      return;
+    }
+    const container = chatScrollRef.current;
+    if (!container) return;
+
+    if (restoredConvKeyRef.current !== activeConversationKey) {
+      if (activeMessageCount === 0) {
+        pinnedToBottomRef.current = true;
+        setShowJumpToLatest(false);
+        return;
+      }
+
+      const saved =
+        latestScrollByConvRef.current.get(activeConversationKey) ??
+        loadChatScrollSnapshot(activeConversationKey);
+
+      const rafId = requestAnimationFrame(() => {
+        const el = chatScrollRef.current;
+        if (!el) return;
+        const anchorEl = saved?.anchorMessageId
+          ? document.getElementById(`msg-${saved.anchorMessageId}`)
+          : null;
+        const restored = computeRestoredScrollTop({
+          saved,
+          scrollHeight: el.scrollHeight,
+          clientHeight: el.clientHeight,
+          anchorElementOffsetTop: anchorEl ? anchorEl.offsetTop : null,
+        });
+        setContainerScrollTopProgrammatic(el, restored.scrollTop, false);
+        pinnedToBottomRef.current = restored.pinnedToBottom;
+        setShowJumpToLatest(!restored.pinnedToBottom);
+        restoredConvKeyRef.current = activeConversationKey;
+        restoredAtMsRef.current = Date.now();
+        lastMessageTailRef.current = {
+          convKey: activeConversationKey,
+          lastId: activeLastMsgId,
+          count: activeMessageCount,
+        };
+      });
+      return () => cancelAnimationFrame(rafId);
+    }
+
+    // Already restored for this conversation: check if genuinely new messages arrived at the tail
+    const prevTail = lastMessageTailRef.current;
+    const isNewTail =
+      prevTail.convKey === activeConversationKey &&
+      activeLastMsgId !== null &&
+      activeLastMsgId !== prevTail.lastId &&
+      activeMessageCount > prevTail.count;
+
+    if (isNewTail) {
+      const addedCount = activeMessageCount - prevTail.count;
+      const shouldScroll = shouldAutoScrollOnNewMessages({
+        pinnedToBottom: pinnedToBottomRef.current,
+        latestAuthorId: activeLastMsgAuthorId,
+        currentUserId: user.id,
+      });
+
+      if (shouldScroll) {
+        const rafId = requestAnimationFrame(() => {
+          const el = chatScrollRef.current;
+          if (!el) return;
+          const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          setContainerScrollTopProgrammatic(el, maxTop, true);
+          pinnedToBottomRef.current = true;
+          setShowJumpToLatest(false);
+          setUnseenBelowCount(0);
+          schedulePersistScroll(
+            activeConversationKey,
+            {
+              atBottom: true,
+              scrollTop: maxTop,
+              anchorMessageId: null,
+              anchorOffset: 0,
+              updatedAt: Date.now(),
+            },
+            true
+          );
+        });
+        lastMessageTailRef.current = {
+          convKey: activeConversationKey,
+          lastId: activeLastMsgId,
+          count: activeMessageCount,
+        };
+        return () => cancelAnimationFrame(rafId);
+      } else {
+        setUnseenBelowCount((c) => c + addedCount);
+        setShowJumpToLatest(true);
+      }
+    }
+
+    lastMessageTailRef.current = {
+      convKey: activeConversationKey,
+      lastId: activeLastMsgId,
+      count: activeMessageCount,
+    };
+  }, [
+    activeConversationKey,
+    messagesMatchActive,
+    activeFirstMsgId,
+    activeLastMsgId,
+    activeLastMsgAuthorId,
+    activeMessageCount,
+    trimmedSearch,
+    showPinnedOnly,
+    user.id,
+  ]);
+
+  // Keep bottom pinned (or saved anchor locked) while decrypted text and async images finish expanding height
+  useEffect(() => {
+    const contentEl = chatContentRef.current;
+    if (!contentEl || typeof ResizeObserver === 'undefined') return;
+
+    const observer = new ResizeObserver(() => {
+      const container = chatScrollRef.current;
+      if (!container || trimmedSearch || showPinnedOnly) return;
+      if (!activeConversationKey) return;
+
+      if (pinnedToBottomRef.current) {
+        const maxTop = Math.max(0, container.scrollHeight - container.clientHeight);
+        if (Math.abs(container.scrollTop - maxTop) > 2) {
+          setContainerScrollTopProgrammatic(container, maxTop, false);
+        }
+        return;
+      }
+
+      // While media is settling right after restoring a scrolled-up conversation, keep the anchor message locked
+      if (
+        restoredConvKeyRef.current === activeConversationKey &&
+        Date.now() - restoredAtMsRef.current < 2500
+      ) {
+        const saved =
+          latestScrollByConvRef.current.get(activeConversationKey) ??
+          loadChatScrollSnapshot(activeConversationKey);
+        if (saved && !saved.atBottom && saved.anchorMessageId) {
+          const anchorEl = document.getElementById(`msg-${saved.anchorMessageId}`);
+          if (anchorEl) {
+            const targetTop = Math.max(
+              0,
+              Math.min(
+                Math.max(0, container.scrollHeight - container.clientHeight),
+                anchorEl.offsetTop - saved.anchorOffset
+              )
+            );
+            if (Math.abs(container.scrollTop - targetTop) > 2) {
+              setContainerScrollTopProgrammatic(container, targetTop, false);
+            }
+          }
+        }
+      }
+    });
+
+    observer.observe(contentEl);
+    return () => observer.disconnect();
+  }, [activeConversationKey, trimmedSearch, showPinnedOnly]);
+
+  // Helper to show a brief non-intrusive notice
+  function flashNotice(text: string) {
+    setChatNotice(text);
+    setTimeout(() => {
+      setChatNotice((curr) => (curr === text ? null : curr));
+    }, 2400);
+  }
+
+  function showCustomContextMenu(menu: AppContextMenuState) {
+    setMessageContextMenu(null);
+    setAppContextMenu(menu);
+  }
+
+  function openMediaContextMenu(e: React.MouseEvent, att: AttachmentMeta) {
+    const kind = classifyAttachmentPreviewKind(att.mimeType);
+    const items: AppContextMenuItem[] = [];
+    if (kind === 'image' || kind === 'video') {
+      items.push({
+        id: 'open-lightbox',
+        label: 'Open Fullscreen',
+        icon: <Maximize2 className="w-3.5 h-3.5" />,
+        onSelect: () => setLightboxAttachment(att),
+      });
+    }
+    if (kind === 'image') {
+      items.push({
+        id: 'copy-image',
+        label: 'Copy Image',
+        icon: <ImageIcon className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          void copyAttachmentImageToClipboard(att.id, token).then((ok) => {
+            flashNotice(ok ? 'Image copied to clipboard.' : 'Could not copy image to clipboard.');
+          });
+        },
+      });
+    }
+    items.push({
+      id: 'download-file',
+      label: 'Save File',
+      icon: <Download className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        void downloadAttachmentFile(att.id, att.originalName, token);
+      },
+    });
+    items.push({
+      id: 'copy-filename',
+      label: 'Copy Filename',
+      icon: <Copy className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        void copyTextToClipboard(att.originalName);
+        flashNotice(`Copied "${att.originalName}"`);
+      },
+    });
+    showCustomContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      kind: 'media',
+      title: att.originalName,
+      subtitle: formatBytesClient(att.originalSize),
+      ariaLabel: `Media actions for ${att.originalName}`,
+      items,
+    });
+  }
+
+  function openServerContextMenu(e: React.MouseEvent, srv: ServerSummary) {
+    e.preventDefault();
+    e.stopPropagation();
+    const isActive = navMode === 'servers' && srv.id === activeServerId;
+    const isOwnerOrAdmin = user.globalRole === 'admin' || srv.ownerId === user.id;
+    const items: AppContextMenuItem[] = [];
+    if (!isActive) {
+      items.push({
+        id: 'open-server',
+        label: 'Open Server',
+        icon: <Compass className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          onSelectNavMode('servers');
+          onSelectServer(srv.id);
+          setMobileNavOpen(false);
+        },
+      });
+    }
+    if (srv.inviteCode) {
+      items.push({
+        id: 'copy-invite',
+        label: 'Copy Invite Code',
+        icon: <Copy className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          void copyTextToClipboard(srv.inviteCode);
+          flashNotice(`Copied invite code for ${srv.name}`);
+        },
+      });
+    }
+    items.push({
+      id: 'server-settings',
+      label: 'Server Settings & Roles',
+      icon: <Settings className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        if (!isActive) {
+          onSelectNavMode('servers');
+          onSelectServer(srv.id);
+        }
+        setServerSettingsTab('roles');
+      },
+    });
+    items.push({
+      id: 'server-theme',
+      label: 'Server Profile & Theme',
+      icon: <Palette className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        if (!isActive) {
+          onSelectNavMode('servers');
+          onSelectServer(srv.id);
+        }
+        setServerSettingsTab('profile');
+      },
+    });
+    if (isActive && effectivePermissions.manageChannels) {
+      items.push({
+        id: 'create-channel',
+        label: 'Create Channel',
+        icon: <Plus className="w-3.5 h-3.5" />,
+        onSelect: () => setCreateChannelConfig({ defaultType: 'text', defaultCategoryId: null }),
+      });
+    }
+    items.push({
+      id: 'copy-server-name',
+      label: 'Copy Server Name',
+      icon: <Copy className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        void copyTextToClipboard(srv.name);
+        flashNotice(`Copied "${srv.name}"`);
+      },
+    });
+    if (isOwnerOrAdmin) {
+      items.push({ type: 'divider', id: 'div-danger' });
+      items.push({
+        id: 'server-danger',
+        label: 'Danger Zone / Delete Server',
+        icon: <Trash2 className="w-3.5 h-3.5" />,
+        danger: true,
+        onSelect: () => {
+          if (!isActive) {
+            onSelectNavMode('servers');
+            onSelectServer(srv.id);
+          }
+          setServerSettingsTab('danger');
+        },
+      });
+    }
+
+    showCustomContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      kind: 'server',
+      title: srv.name,
+      subtitle: `${srv.memberCount} member${srv.memberCount === 1 ? '' : 's'} · ${srv.channels.length} channel${srv.channels.length === 1 ? '' : 's'}`,
+      ariaLabel: `Server actions for ${srv.name}`,
+      items,
+    });
+  }
+
+  function openChannelContextMenu(e: React.MouseEvent, ch: ChannelItem) {
+    e.preventDefault();
+    e.stopPropagation();
+    const isVoice = ch.type === 'voice';
+    const connectedHere = isVoice && ch.id === connectedVoiceChannelId;
+    const isMuted = notificationPrefs.mutedChannelIds.includes(ch.id);
+    const items: AppContextMenuItem[] = [];
+
+    if (isVoice) {
+      if (connectedHere) {
+        items.push({
+          id: 'leave-voice',
+          label: 'Disconnect from Voice',
+          icon: <HeadphoneOff className="w-3.5 h-3.5" />,
+          danger: true,
+          onSelect: () => onLeaveVoiceChannel(),
+        });
+      } else if (effectivePermissions.connectVoice && !isTimedOut) {
+        items.push({
+          id: 'join-voice',
+          label: 'Join Voice Channel',
+          icon: <Volume2 className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            onSelectChannel(ch.id);
+            void onJoinVoiceChannel(ch.id);
+          },
+        });
+      }
+    } else if (ch.id !== activeChannelId) {
+      items.push({
+        id: 'open-channel',
+        label: 'Open Channel',
+        icon: ch.type === 'forum' ? <MessagesSquare className="w-3.5 h-3.5" /> : <Hash className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          onSelectChannel(ch.id);
+          setMobileNavOpen(false);
+        },
+      });
+    }
+
+    if (!isVoice) {
+      items.push({
+        id: 'toggle-mute',
+        label: isMuted ? 'Unmute Channel' : 'Mute Channel',
+        icon: isMuted ? <Bell className="w-3.5 h-3.5" /> : <BellOff className="w-3.5 h-3.5" />,
+        onSelect: () => toggleMuteTarget('channel', ch.id),
+      });
+    }
+
+    if (ch.type === 'text') {
+      items.push({
+        id: 'pinned-messages',
+        label: 'View Pinned Messages',
+        icon: <Pin className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          if (ch.id !== activeChannelId) onSelectChannel(ch.id);
+          setShowPinnedDrawer(true);
+        },
+      });
+    }
+
+    if (!isVoice) {
+      items.push({
+        id: 'channel-media',
+        label: 'View Channel Media',
+        icon: <FolderOpen className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          if (ch.id !== activeChannelId) onSelectChannel(ch.id);
+          setShowMediaDrawer(true);
+        },
+      });
+    }
+
+    items.push({
+      id: 'copy-channel-name',
+      label: 'Copy Channel Name',
+      icon: <Copy className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        void copyTextToClipboard(`#${ch.name}`);
+        flashNotice(`Copied #${ch.name}`);
+      },
+    });
+
+    if (effectivePermissions.manageChannels) {
+      items.push({ type: 'divider', id: 'div-manage' });
+      items.push({
+        id: 'edit-channel',
+        label: 'Edit Channel & Permissions',
+        icon: <Pencil className="w-3.5 h-3.5" />,
+        onSelect: () => setEditingChannel(ch),
+      });
+    }
+
+    showCustomContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      kind: 'channel',
+      title: `${isVoice ? '' : '#'}${ch.name}`,
+      subtitle:
+        ch.type === 'voice'
+          ? 'Voice Channel'
+          : ch.type === 'forum'
+            ? 'Forum Channel'
+            : ch.isPrivate
+              ? 'Private Text Channel'
+              : 'Text Channel',
+      ariaLabel: `Channel actions for ${ch.name}`,
+      items,
+    });
+  }
+
+  function openCategoryContextMenu(e: React.MouseEvent, category: ChannelCategory) {
+    e.preventDefault();
+    e.stopPropagation();
+    const collapsed = Boolean(collapsedCategories[category.id]);
+    const items: AppContextMenuItem[] = [
+      {
+        id: 'toggle-collapse',
+        label: collapsed ? 'Expand Category' : 'Collapse Category',
+        icon: collapsed ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />,
+        onSelect: () => toggleCategoryCollapsed(category.id),
+      },
+    ];
+    if (effectivePermissions.manageChannels) {
+      items.push({
+        id: 'add-channel',
+        label: 'Create Channel Here',
+        icon: <Plus className="w-3.5 h-3.5" />,
+        onSelect: () =>
+          setCreateChannelConfig({ defaultType: 'text', defaultCategoryId: category.id }),
+      });
+      items.push({
+        id: 'edit-category',
+        label: 'Edit Category',
+        icon: <Pencil className="w-3.5 h-3.5" />,
+        onSelect: () => setCategoryModalState({ mode: 'edit', category }),
+      });
+    }
+    showCustomContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      kind: 'category',
+      title: category.name,
+      subtitle: category.isPrivate ? 'Private Category' : 'Category',
+      ariaLabel: `Category actions for ${category.name}`,
+      items,
+    });
+  }
+
+  function openDmThreadContextMenu(e: React.MouseEvent, thread: DmThreadSummary) {
+    e.preventDefault();
+    e.stopPropagation();
+    const isMuted = notificationPrefs.mutedDmIds.includes(thread.id);
+    const items: AppContextMenuItem[] = [];
+    if (thread.id !== activeDmThreadId) {
+      items.push({
+        id: 'open-dm',
+        label: 'Open Conversation',
+        icon: <MessageSquare className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          onSelectDmThread(thread.id);
+          setMobileNavOpen(false);
+        },
+      });
+    }
+    items.push({
+      id: 'mute-dm',
+      label: isMuted ? 'Unmute Conversation' : 'Mute Conversation',
+      icon: isMuted ? <Bell className="w-3.5 h-3.5" /> : <BellOff className="w-3.5 h-3.5" />,
+      onSelect: () => toggleMuteTarget('dm', thread.id),
+    });
+    items.push({
+      id: 'rename-dm',
+      label: 'Rename Conversation',
+      icon: <Pencil className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        if (thread.id !== activeDmThreadId) onSelectDmThread(thread.id);
+        setDmTitleDraft(thread.title || '');
+        setEditingDmTitle(true);
+      },
+    });
+    items.push({
+      id: 'retention-dm',
+      label: 'Auto-Delete Timer',
+      icon: <Clock className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        if (thread.id !== activeDmThreadId) onSelectDmThread(thread.id);
+        setDmRetentionDraft(thread.autoDeleteMinutes ?? 0);
+        setDmRetentionModalOpen(true);
+      },
+    });
+    items.push({
+      id: 'media-dm',
+      label: 'View Shared Media',
+      icon: <FolderOpen className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        if (thread.id !== activeDmThreadId) onSelectDmThread(thread.id);
+        setShowMediaDrawer(true);
+      },
+    });
+    items.push({
+      id: 'profile-dm',
+      label: 'View Profile',
+      icon: <User className="w-3.5 h-3.5" />,
+      onSelect: () => setProfileModalUserId(thread.otherUser.id),
+    });
+    items.push({
+      id: 'copy-dm-handle',
+      label: 'Copy Username',
+      icon: <Copy className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        void copyTextToClipboard(`@${thread.otherUser.username}`);
+        flashNotice(`Copied @${thread.otherUser.username}`);
+      },
+    });
+    items.push({ type: 'divider', id: 'div-delete-dm' });
+    items.push({
+      id: 'delete-dm',
+      label: 'Delete Conversation',
+      icon: <Trash2 className="w-3.5 h-3.5" />,
+      danger: true,
+      onSelect: () => setConfirmDeleteDmThread(thread),
+    });
+
+    showCustomContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      kind: 'dm',
+      title: thread.title?.trim() || thread.otherUser.displayName,
+      subtitle: `@${thread.otherUser.username}`,
+      ariaLabel: `Conversation actions for ${thread.otherUser.displayName}`,
+      items,
+    });
+  }
+
+  function openMemberContextMenu(
+    e: React.MouseEvent,
+    target: {
+      userId: string;
+      username: string;
+      displayName: string;
+      isBot?: boolean;
+      roleLabel?: string | null;
+    }
+  ) {
+    e.preventDefault();
+    e.stopPropagation();
+    const isSelf = target.userId === user.id;
+    const canMentionInComposer =
+      navMode === 'dms' ? Boolean(activeDmThread) : Boolean(activeChannel?.type === 'text' && canSendInActiveChannel);
+    const canModerate =
+      navMode === 'servers' &&
+      !isSelf &&
+      !target.isBot &&
+      (effectivePermissions.manageRoles ||
+        effectivePermissions.timeoutMembers ||
+        effectivePermissions.kickMembers ||
+        effectivePermissions.banMembers);
+
+    const items: AppContextMenuItem[] = [
+      {
+        id: 'view-profile',
+        label: 'View Profile',
+        icon: <User className="w-3.5 h-3.5" />,
+        onSelect: () => setProfileModalUserId(target.userId),
+      },
+    ];
+    if (!isSelf && !target.isBot) {
+      items.push({
+        id: 'send-dm',
+        label: 'Send Direct Message',
+        icon: <MessageSquare className="w-3.5 h-3.5" />,
+        onSelect: () => void onStartDmWithUser(target.userId),
+      });
+    }
+    if (canMentionInComposer && target.username) {
+      items.push({
+        id: 'mention-user',
+        label: `Mention @${target.username}`,
+        icon: <AtSign className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          const insertion = `@${target.username} `;
+          setComposerText((prev) =>
+            prev.length === 0 || prev.endsWith(' ') || prev.endsWith('\n')
+              ? `${prev}${insertion}`
+              : `${prev} ${insertion}`
+          );
+          requestAnimationFrame(() => composerInputRef.current?.focus());
+        },
+      });
+    }
+    if (target.username) {
+      items.push({
+        id: 'copy-username',
+        label: 'Copy Username',
+        icon: <Copy className="w-3.5 h-3.5" />,
+        onSelect: () => {
+          void copyTextToClipboard(`@${target.username}`);
+          flashNotice(`Copied @${target.username}`);
+        },
+      });
+    }
+    if (canModerate) {
+      items.push({ type: 'divider', id: 'div-mod' });
+      items.push({
+        id: 'manage-member',
+        label: 'Roles & Moderation',
+        icon: <Shield className="w-3.5 h-3.5" />,
+        onSelect: () => setServerSettingsTab('members'),
+      });
+    }
+
+    showCustomContextMenu({
+      x: e.clientX,
+      y: e.clientY,
+      kind: 'member',
+      title: target.displayName,
+      subtitle: target.roleLabel
+        ? `@${target.username} · ${target.roleLabel}`
+        : `@${target.username}`,
+      ariaLabel: `Member actions for ${target.displayName}`,
+      items,
+    });
+  }
+
   function renderReactionEmoji(emoji: string) {
     if (emoji.startsWith('custom:')) {
       const id = emoji.slice(7);
@@ -1698,6 +2529,35 @@ export function ChatWorkspace({
               onSelectNavMode('dms');
               setMobileNavOpen(false);
             }}
+            onContextMenu={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              showCustomContextMenu({
+                x: e.clientX,
+                y: e.clientY,
+                kind: 'dm',
+                title: 'Direct Messages',
+                subtitle: `${dmThreads.length} conversation${dmThreads.length === 1 ? '' : 's'}`,
+                ariaLabel: 'Direct Messages actions',
+                items: [
+                  {
+                    id: 'open-dms',
+                    label: 'Open Direct Messages',
+                    icon: <MessageSquare className="w-3.5 h-3.5" />,
+                    onSelect: () => {
+                      onSelectNavMode('dms');
+                      setMobileNavOpen(false);
+                    },
+                  },
+                  {
+                    id: 'new-dm',
+                    label: 'New Private Message',
+                    icon: <Plus className="w-3.5 h-3.5" />,
+                    onSelect: () => void openDmDirectory(),
+                  },
+                ],
+              });
+            }}
             title="RelayNAS — Direct Messages"
             aria-label="Direct Messages"
             aria-current={navMode === 'dms' ? 'page' : undefined}
@@ -1741,6 +2601,7 @@ export function ChatWorkspace({
                     onSelectServer(srv.id);
                     setMobileNavOpen(false);
                   }}
+                  onContextMenu={(e) => openServerContextMenu(e, srv)}
                   title={srv.name}
                   aria-label={`Select server ${srv.name}`}
                   aria-current={isActive ? 'page' : undefined}
@@ -1905,6 +2766,7 @@ export function ChatWorkspace({
                       return (
                         <div
                           key={t.id}
+                          onContextMenu={(e) => openDmThreadContextMenu(e, t)}
                           className={`group w-full flex items-center gap-1 rounded-lg transition-colors ${
                             selected
                               ? 'bg-[var(--rn-bg-elevated)] text-[var(--rn-text-primary)] font-medium'
@@ -2130,6 +2992,7 @@ export function ChatWorkspace({
                           setDropTargetKey(null);
                         }}
                         data-testid={`channel-row-${ch.id}`}
+                        onContextMenu={(e) => openChannelContextMenu(e, ch)}
                         className={`space-y-1 rounded-lg transition-colors ${
                           isDropTarget ? 'ring-1 ring-[var(--rn-accent)] bg-[var(--rn-accent)]/10' : ''
                         }`}
@@ -2370,7 +3233,10 @@ export function ChatWorkspace({
                             }`}
                             data-testid={`category-section-${category.id}`}
                           >
-                            <div className="group/cat px-1 pb-0.5 flex items-center justify-between gap-1">
+                            <div
+                              onContextMenu={(e) => openCategoryContextMenu(e, category)}
+                              className="group/cat px-1 pb-0.5 flex items-center justify-between gap-1"
+                            >
                               <button
                                 type="button"
                                 onClick={() => toggleCategoryCollapsed(category.id)}
@@ -3395,15 +4261,23 @@ export function ChatWorkspace({
                   </p>
                 </div>
               )}
-              <div
-                className={`flex-1 overflow-y-auto px-4 sm:px-6 py-5 ${
-                  messageLayout === 'compact'
-                    ? 'space-y-1.5'
-                    : messageLayout === 'glass'
-                      ? 'space-y-2.5'
-                      : 'space-y-5'
-                }`}
-              >
+              <div className="relative flex-1 min-h-0 flex flex-col">
+                <div
+                  ref={chatScrollRef}
+                  onScroll={handleChatViewportScroll}
+                  data-testid="chat-scroll-viewport"
+                  className="flex-1 overflow-y-auto px-4 sm:px-6 py-5"
+                >
+                  <div
+                    ref={chatContentRef}
+                    className={
+                      messageLayout === 'compact'
+                        ? 'space-y-1.5'
+                        : messageLayout === 'glass'
+                          ? 'space-y-2.5'
+                          : 'space-y-5'
+                    }
+                  >
               {navMode === 'dms' ? (
                 !activeDmThread ? (
                   <div className="py-12 max-w-md">
@@ -3489,6 +4363,7 @@ export function ChatWorkspace({
                             return;
                           }
                           e.preventDefault();
+                          setAppContextMenu(null);
                           setMessageContextMenu({
                             x: e.clientX,
                             y: e.clientY,
@@ -3521,6 +4396,13 @@ export function ChatWorkspace({
                         <button
                           type="button"
                           onClick={() => setProfileModalUserId(msg.authorId)}
+                          onContextMenu={(e) =>
+                            openMemberContextMenu(e, {
+                              userId: msg.authorId,
+                              username: msg.authorUsername,
+                              displayName: msg.authorDisplayName,
+                            })
+                          }
                           aria-label={`View profile of ${msg.authorDisplayName}`}
                           className="rounded-full shrink-0 mt-0.5 hover:opacity-90 focus:outline-none focus:ring-2 focus:ring-[var(--rn-accent)]"
                         >
@@ -3561,6 +4443,13 @@ export function ChatWorkspace({
                               <button
                                 type="button"
                                 onClick={() => setProfileModalUserId(msg.authorId)}
+                                onContextMenu={(e) =>
+                                  openMemberContextMenu(e, {
+                                    userId: msg.authorId,
+                                    username: msg.authorUsername,
+                                    displayName: msg.authorDisplayName,
+                                  })
+                                }
                                 className="font-semibold text-[var(--rn-text-primary)] text-sm hover:underline text-left"
                               >
                                 {msg.authorDisplayName}
@@ -3765,6 +4654,7 @@ export function ChatWorkspace({
                               att={att}
                               token={token}
                               onOpenLightbox={setLightboxAttachment}
+                              onMediaContextMenu={openMediaContextMenu}
                             />
                           ))}
 
@@ -3861,6 +4751,7 @@ export function ChatWorkspace({
                           return;
                         }
                         e.preventDefault();
+                        setAppContextMenu(null);
                         setMessageContextMenu({
                           x: e.clientX,
                           y: e.clientY,
@@ -3895,6 +4786,15 @@ export function ChatWorkspace({
                       <button
                         type="button"
                         onClick={() => setProfileModalUserId(msg.authorId)}
+                        onContextMenu={(e) =>
+                          openMemberContextMenu(e, {
+                            userId: msg.authorId,
+                            username: msg.authorUsername,
+                            displayName: msg.authorDisplayName,
+                            isBot: msg.authorIsBot,
+                            roleLabel: msg.authorRoleName || (msg.authorGlobalRole === 'admin' ? 'Admin' : null),
+                          })
+                        }
                         aria-label={`View profile of ${msg.authorDisplayName}`}
                         className="rounded-full shrink-0 mt-0.5 hover:opacity-90 focus:outline-none focus:ring-2 focus:ring-[var(--rn-accent)]"
                       >
@@ -3940,6 +4840,17 @@ export function ChatWorkspace({
                             <button
                               type="button"
                               onClick={() => setProfileModalUserId(msg.authorId)}
+                              onContextMenu={(e) =>
+                                openMemberContextMenu(e, {
+                                  userId: msg.authorId,
+                                  username: msg.authorUsername,
+                                  displayName: msg.authorDisplayName,
+                                  isBot: msg.authorIsBot,
+                                  roleLabel:
+                                    msg.authorRoleName ||
+                                    (msg.authorGlobalRole === 'admin' ? 'Admin' : null),
+                                })
+                              }
                               className="font-semibold text-[var(--rn-text-primary)] text-sm hover:underline text-left"
                             >
                               {msg.authorDisplayName}
@@ -4202,6 +5113,7 @@ export function ChatWorkspace({
                             att={att}
                             token={token}
                             onOpenLightbox={setLightboxAttachment}
+                            onMediaContextMenu={openMediaContextMenu}
                           />
                         ))}
 
@@ -4266,8 +5178,26 @@ export function ChatWorkspace({
                   </div>
                 )}
 
-              <div ref={bottomRef} />
-            </div>
+                  <div ref={bottomRef} />
+                  </div>
+                </div>
+
+                {showJumpToLatest && !trimmedSearch && !showPinnedOnly && (
+                  <button
+                    type="button"
+                    onClick={jumpToLatestMessages}
+                    data-testid="jump-to-latest-btn"
+                    className="absolute bottom-3 right-5 z-20 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-[var(--rn-bg-surface)] hover:bg-[var(--rn-bg-elevated)] border border-[var(--rn-border)] shadow-lg text-xs font-medium text-[var(--rn-text-primary)] transition-all"
+                  >
+                    <ArrowDown className="w-3.5 h-3.5 text-[var(--rn-accent)]" />
+                    <span>
+                      {unseenBelowCount > 0
+                        ? `${unseenBelowCount} new message${unseenBelowCount === 1 ? '' : 's'}`
+                        : 'Jump to latest'}
+                    </span>
+                  </button>
+                )}
+              </div>
 
             {chatNotice && (
               <div
@@ -4712,7 +5642,19 @@ export function ChatWorkspace({
                     </h3>
                     <div className="space-y-2">
                       {onlineMembers.map((m) => (
-                        <div key={m.userId} className="group flex items-center justify-between gap-1.5">
+                        <div
+                          key={m.userId}
+                          onContextMenu={(e) =>
+                            openMemberContextMenu(e, {
+                              userId: m.userId,
+                              username: m.username,
+                              displayName: m.displayName,
+                              isBot: m.isBot,
+                              roleLabel: m.roleName || (m.globalRole === 'admin' ? 'Admin' : null),
+                            })
+                          }
+                          className="group flex items-center justify-between gap-1.5"
+                        >
                           <button
                             type="button"
                             onClick={() => setProfileModalUserId(m.userId)}
@@ -4841,7 +5783,19 @@ export function ChatWorkspace({
                       </h3>
                       <div className="space-y-2 opacity-75">
                         {offlineMembers.map((m) => (
-                          <div key={m.userId} className="group flex items-center justify-between gap-1.5">
+                          <div
+                            key={m.userId}
+                            onContextMenu={(e) =>
+                              openMemberContextMenu(e, {
+                                userId: m.userId,
+                                username: m.username,
+                                displayName: m.displayName,
+                                isBot: m.isBot,
+                                roleLabel: m.roleName || (m.globalRole === 'admin' ? 'Admin' : null),
+                              })
+                            }
+                            className="group flex items-center justify-between gap-1.5"
+                          >
                             <button
                               type="button"
                               onClick={() => setProfileModalUserId(m.userId)}
@@ -5373,6 +6327,9 @@ export function ChatWorkspace({
             );
           }}
         />
+      )}
+      {appContextMenu && (
+        <AppContextMenu {...appContextMenu} onClose={() => setAppContextMenu(null)} />
       )}
       {dmRetentionModalOpen && activeDmThread && (
         <div

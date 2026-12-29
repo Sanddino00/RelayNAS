@@ -41,3 +41,47 @@ export function shouldIgnoreContextMenuTarget(
   const tag = (target.tagName || '').toUpperCase();
   return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT';
 }
+
+const NON_TEXT_INPUT_TYPES = new Set([
+  'button',
+  'checkbox',
+  'color',
+  'file',
+  'hidden',
+  'image',
+  'radio',
+  'range',
+  'reset',
+  'submit',
+]);
+
+export interface ContextMenuTargetLike {
+  tagName?: string;
+  type?: string;
+  isContentEditable?: boolean;
+  closest?: (selector: string) => unknown;
+}
+
+/**
+ * Returns true ONLY when the user right-clicks inside an editable text field
+ * where native Copy/Cut/Paste/Spellcheck actions are expected.
+ * Everywhere else (images, messages, sidebars, buttons, blank canvas), RelayNAS
+ * suppresses the browser/WebView2 context menu in favor of custom app menus.
+ */
+export function shouldAllowNativeContextMenu(target: ContextMenuTargetLike | null): boolean {
+  if (!target) return false;
+  if (target.isContentEditable) return true;
+  const tag = (target.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA') return true;
+  if (tag === 'INPUT') {
+    const inputType = (target.type || 'text').toLowerCase();
+    return !NON_TEXT_INPUT_TYPES.has(inputType);
+  }
+  if (typeof target.closest === 'function') {
+    if (target.closest('textarea, [contenteditable="true"], [contenteditable=""]')) {
+      return true;
+    }
+  }
+  return false;
+}
+
