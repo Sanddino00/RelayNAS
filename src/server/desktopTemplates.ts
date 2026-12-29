@@ -2062,7 +2062,7 @@ fn download_and_stage_update(server_url: &str, manifest: &UpdateManifestResponse
         }
     }
     if let Some(gh_url) = manifest.direct_github_url.as_deref() {
-        if is_allowed_github_release_url(gh_url) && !candidate_urls.iter().any(|u| u == gh_url) {
+        if is_allowed_github_release_url(gh_url) && !candidate_urls.iter().any(|u| u.as_str() == gh_url) {
             candidate_urls.push(gh_url.to_string());
         }
     }
@@ -3026,8 +3026,8 @@ fn main() -> wry::Result<()> {
                                     let _ = u_proxy.send_event(UserEvent::UpdateStatus(UpdateStatusEvent {
                                         state: "restarting".to_string(),
                                         message: format!("Verified SHA-256! Restarting into v{}...", m.latest_version),
-                                        version: Some(m.latest_version),
-                                        release_url: Some(m.release_url),
+                                        version: Some(m.latest_version.clone()),
+                                        release_url: if m.release_url.is_empty() { None } else { Some(m.release_url.clone()) },
                                     }));
                                     match launch_swap_and_restart(&staged) {
                                         Ok(()) => {

@@ -238,10 +238,12 @@ test('Rust desktop app opens first-run setup when serverUrl is placeholder, miss
   assert.ok(mainRs.includes('#[derive(Debug, Clone, Serialize, Deserialize, Default)]'));
   assert.ok(mainRs.includes('#[serde(default)]\n    server_url: String,'));
 
-  // Updater resilience: direct GitHub HTTPS fallback + JSON error extraction
+  // Updater resilience: direct GitHub HTTPS fallback + JSON error extraction + no move-after-use
   assert.ok(mainRs.includes('direct_github_url: Option<String>'));
   assert.ok(mainRs.includes('fn is_allowed_github_release_url(raw: &str) -> bool'));
   assert.ok(mainRs.includes('fn format_ureq_error(err: ureq::Error) -> String'));
+  assert.ok(!mainRs.includes('version: Some(m.latest_version),'));
+  assert.ok(!mainRs.includes('release_url: Some(m.release_url),'));
 
   // Placeholder & empty URL detection + bare subdomain normalization
   assert.ok(mainRs.includes('fn is_placeholder_or_empty_url(raw: &str) -> bool'));
