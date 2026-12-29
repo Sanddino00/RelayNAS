@@ -426,6 +426,28 @@ export function selectAndroidReleaseAsset(
   return fallbackMatch || null;
 }
 
+/**
+ * Picks the highest semantic-version non-draft release containing matching assets
+ * (supports both unified "v2.5.5" releases and legacy "desktop-v*" / "android-v*" releases).
+ */
+export function selectLatestReleaseWithAsset(
+  releases: GithubReleaseRecord[],
+  matchesAssets: (assets: GithubReleaseAsset[]) => boolean
+): GithubReleaseRecord | null {
+  const candidates = releases.filter(
+    (r) => !r.draft && Array.isArray(r.assets) && r.assets.length > 0 && matchesAssets(r.assets)
+  );
+  if (candidates.length === 0) return null;
+  candidates.sort((a, b) => {
+    const cmp = compareSemver(b.tag_name, a.tag_name);
+    if (cmp !== 0) return cmp;
+    const ta = a.published_at ? Date.parse(a.published_at) : 0;
+    const tb = b.published_at ? Date.parse(b.published_at) : 0;
+    return tb - ta;
+  });
+  return candidates[0] || null;
+}
+
 interface CachedReleaseState {
   repo: string;
   fetchedAt: number;
@@ -575,28 +597,38 @@ export async function getCachedGithubRepoState(
 
     if (releasesRes.ok && Array.isArray(releasesRes.data)) {
       const published = releasesRes.data.filter((r) => !r.draft);
-      const nonAndroidPublished = published.filter((r) => !/^android-v/i.test(r.tag_name));
+      const hasDesktopAsset = (assets: GithubReleaseAsset[]) =>
+        Boolean(
+          selectReleaseAssetForPlatform(assets, 'windows') ||
+            selectReleaseAssetForPlatform(assets, 'macos') ||
+            selectReleaseAssetForPlatform(assets, 'linux')
+        );
+      const hasAndroidAsset = (assets: GithubReleaseAsset[]) =>
+        Boolean(selectAndroidReleaseAsset(assets));
+
       release =
-        nonAndroidPublished.find((r) => /^desktop-v/i.test(r.tag_name) && (r.assets?.length || 0) > 0) ||
-        nonAndroidPublished.find((r) => (r.assets?.length || 0) > 0) ||
-        nonAndroidPublished[0] ||
+        selectLatestReleaseWithAsset(published, hasDesktopAsset) ||
+        published.find((r) => !/^android-v/i.test(r.tag_name)) ||
+        published[0] ||
         null;
 
       androidRelease =
-        published.find(
-          (r) =>
-            /^android-v/i.test(r.tag_name) &&
-            Boolean(r.assets && selectAndroidReleaseAsset(r.assets))
-        ) ||
-        published.find((r) => Boolean(r.assets && selectAndroidReleaseAsset(r.assets))) ||
+        selectLatestReleaseWithAsset(published, hasAndroidAsset) ||
         published.find((r) => /^android-v/i.test(r.tag_name)) ||
-        null;
+        release;
 
       if (release) {
         shaMap = await loadReleaseShaMap(release, 'desktop-manifest.json');
       }
       if (androidRelease) {
-        androidShaMap = await loadReleaseShaMap(androidRelease, 'android-manifest.json');
+        if (release && androidRelease.tag_name === release.tag_name) {
+          androidShaMap = shaMap;
+          if (Object.keys(androidShaMap).length === 0) {
+            androidShaMap = await loadReleaseShaMap(androidRelease, 'android-manifest.json');
+          }
+        } else {
+          androidShaMap = await loadReleaseShaMap(androidRelease, 'android-manifest.json');
+        }
       }
     } else if (releasesRes.status === 404) {
       error = null; // Repository exists without releases yet or hasn't been pushed yet

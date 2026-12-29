@@ -1,4 +1,4 @@
-name: Build & Release RelayNAS Desktop App
+name: Build & Release RelayNAS Apps
 
 on:
   workflow_dispatch:
@@ -6,12 +6,14 @@ on:
     branches: [main, master]
     paths:
       - 'src/server/desktopTemplates.ts'
+      - 'src/server/androidTemplates.ts'
       - 'src/server/desktopIcon.ts'
       - 'scripts/export-desktop-src.ts'
+      - 'scripts/export-android-src.ts'
       - '.github/workflows/build-desktop.yml'
 
 concurrency:
-  group: desktop-${{ github.ref }}
+  group: apps-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
@@ -69,60 +71,134 @@ jobs:
           mkdir -p staged-release
           cp "${{ matrix.bin }}" "staged-release/${{ matrix.asset }}"
 
-      - name: Upload built binary artifact
+      - name: Upload built desktop binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: desktop-${{ matrix.platform }}
           path: staged-release/${{ matrix.asset }}
 
-  publish-release:
-    needs: build-desktop
+  build-android:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Download built desktop binaries
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Install tsx for template export
+        run: npm install --no-save tsx
+
+      - name: Export Android project from server templates
+        run: npx tsx scripts/export-android-src.ts android-dist https://chat.yourdomain.com
+
+      - name: Prepare APK signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASS" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASS" ]; then
+            echo "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/relaynas-release.jks"
+            echo "RELAYNAS_KEYSTORE_PATH=$RUNNER_TEMP/relaynas-release.jks" >> "$GITHUB_ENV"
+            echo "RELAYNAS_KEYSTORE_PASSWORD=$KEYSTORE_PASS" >> "$GITHUB_ENV"
+            echo "RELAYNAS_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "RELAYNAS_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+            echo "Using repository release signing keystore."
+          else
+            echo "No custom ANDROID_KEYSTORE_BASE64 secret configured; Gradle will sign with Android debug key."
+          fi
+
+      - name: Build Android APK
+        working-directory: android-dist
+        run: gradle assembleRelease --no-daemon
+
+      - name: Stage Android APK
+        run: |
+          mkdir -p staged-release
+          cp android-dist/app/build/outputs/apk/release/app-release.apk staged-release/RelayNAS-Android.apk
+
+      - name: Upload built Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobile-android
+          path: staged-release/RelayNAS-Android.apk
+
+  publish-release:
+    needs: [build-desktop, build-android]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download all built app binaries
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Extract desktop version and generate SHA-256 manifest
+      - name: Extract app version and generate unified SHA-256 manifests
         id: meta
         run: |
           VERSION=$(node -e "const fs = require('fs'); const txt = fs.readFileSync('src/server/desktopTemplates.ts', 'utf8'); const m = txt.match(/export const DESKTOP_SHELL_VERSION\s*=\s*'([^']+)'/); if (!m) process.exit(1); console.log(m[1]);")
           export VERSION
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "tag=desktop-v$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=v$VERSION" >> "$GITHUB_OUTPUT"
 
           cd release-assets
-          sha256sum RelayNAS-Windows-x64.exe RelayNAS-macOS RelayNAS-Linux-x64 > SHA256SUMS.txt
+          sha256sum RelayNAS-Windows-x64.exe RelayNAS-macOS RelayNAS-Linux-x64 RelayNAS-Android.apk > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
           node -e '
             const fs = require("fs");
             const crypto = require("crypto");
             const version = process.env.VERSION;
-            const tag = "desktop-v" + version;
-            const files = ["RelayNAS-Windows-x64.exe", "RelayNAS-macOS", "RelayNAS-Linux-x64"];
+            const tag = "v" + version;
+            const files = [
+              { key: "windows", name: "RelayNAS-Windows-x64.exe" },
+              { key: "macos", name: "RelayNAS-macOS" },
+              { key: "linux", name: "RelayNAS-Linux-x64" },
+              { key: "android", name: "RelayNAS-Android.apk" }
+            ];
             const assets = {};
-            for (const name of files) {
-              const buf = fs.readFileSync(name);
+            for (const f of files) {
+              const buf = fs.readFileSync(f.name);
               const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
-              const key = name.includes("Windows") ? "windows" : name.includes("macOS") ? "macos" : "linux";
-              assets[key] = { name, size: buf.length, sha256 };
+              assets[f.key] = { name: f.name, size: buf.length, sha256 };
             }
+            const builtAt = new Date().toISOString();
+            const commit = process.env.GITHUB_SHA || "";
             fs.writeFileSync("desktop-manifest.json", JSON.stringify({
               version,
               tag,
-              builtAt: new Date().toISOString(),
-              commit: process.env.GITHUB_SHA || "",
+              builtAt,
+              commit,
               assets
+            }, null, 2));
+            fs.writeFileSync("android-manifest.json", JSON.stringify({
+              version,
+              tag,
+              builtAt,
+              commit,
+              assets: { android: assets.android }
             }, null, 2));
           '
 
-      - name: Create or update GitHub Release
+      - name: Create or update unified GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag }}
@@ -133,16 +209,21 @@ jobs:
               release-assets/RelayNAS-Windows-x64.exe \
               release-assets/RelayNAS-macOS \
               release-assets/RelayNAS-Linux-x64 \
+              release-assets/RelayNAS-Android.apk \
               release-assets/SHA256SUMS.txt \
               release-assets/desktop-manifest.json \
+              release-assets/android-manifest.json \
               --clobber
           else
             gh release create "$TAG" \
               release-assets/RelayNAS-Windows-x64.exe \
               release-assets/RelayNAS-macOS \
               release-assets/RelayNAS-Linux-x64 \
+              release-assets/RelayNAS-Android.apk \
               release-assets/SHA256SUMS.txt \
               release-assets/desktop-manifest.json \
-              --title "RelayNAS Desktop v$VERSION" \
-              --notes "Pre-built auto-updating RelayNAS Rust Desktop binaries (Windows, macOS, Linux) with SHA-256 checksums. Existing RelayNAS desktop installs will detect and apply this update automatically."
+              release-assets/android-manifest.json \
+              --latest \
+              --title "RelayNAS v$VERSION" \
+              --notes "Unified pre-built RelayNAS release for Windows, macOS, Linux, and Android (APK) with SHA-256 checksum verification. Existing Desktop and Android installs detect and apply updates automatically."
           fi

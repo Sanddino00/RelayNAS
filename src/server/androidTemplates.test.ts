@@ -11,7 +11,7 @@ import {
 } from './androidTemplates';
 
 test('semverToAndroidVersionCode converts semver to monotonic Android integer codes', () => {
-  assert.equal(semverToAndroidVersionCode('2.5.4'), 20504);
+  assert.equal(semverToAndroidVersionCode('2.5.5'), 20505);
   assert.equal(semverToAndroidVersionCode('v3.0.1'), 30001);
   assert.equal(semverToAndroidVersionCode('2.10.12'), 21012);
   assert.equal(ANDROID_VERSION_CODE, semverToAndroidVersionCode(ANDROID_APP_VERSION));

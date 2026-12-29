@@ -1,7 +1,7 @@
 import { generateRelayNasIconPng } from './desktopIcon';
 import { normalizeDesktopServerUrl } from './desktopTemplates';
 
-export const ANDROID_APP_VERSION = '2.5.4';
+export const ANDROID_APP_VERSION = '2.5.5';
 export const ANDROID_PACKAGE_ID = 'com.relaynas.app';
 
 export interface AndroidBundleFile {
@@ -1115,7 +1115,7 @@ Lightweight native Kotlin Android client for your self-hosted **RelayNAS** TrueN
 ## Build Options
 
 ### Option 1: Pre-built APK (Recommended — Zero Setup)
-Push to GitHub and the included \`.github/workflows/build-android.yml\` workflow automatically builds and publishes \`RelayNAS-Android.apk\` to GitHub Releases.
+Push to GitHub and the included \`.github/workflows/build-desktop.yml\` workflow automatically builds and publishes \`RelayNAS-Android.apk\` alongside the Desktop binaries in a single unified GitHub Release.
 
 ### Option 2: Build Locally in Android Studio / Gradle
 1. Unzip this folder and open it in **Android Studio** (or run from terminal with JDK 17 + Android SDK 34).

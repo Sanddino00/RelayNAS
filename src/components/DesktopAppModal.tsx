@@ -593,13 +593,13 @@ export function DesktopAppModal({ token, onClose }: DesktopAppModalProps) {
                       <span>
                         {androidManifest?.hasPrebuiltApk
                           ? `Pre-Built Android APK (v${androidManifest.latestVersion})`
-                          : `Native Android APK (v${androidManifest?.androidAppVersion || '2.5.4'})`}
+                          : `Native Android APK (v${androidManifest?.androidAppVersion || '2.5.5'})`}
                       </span>
                     </div>
                     <p className="text-[11px] text-[var(--rn-text-muted)] leading-relaxed">
                       {androidManifest?.hasPrebuiltApk
                         ? `Built automatically by GitHub Actions (${androidManifest.assetName}${androidManifest.fileSize ? ` · ${formatBytesClient(androidManifest.fileSize)}` : ''}). Works over TrueNAS LAN HTTP and Cloudflare HTTPS with built-in SHA-256 APK updates.`
-                        : `Includes built-in SHA-256 APK updates, multi-file uploads, WebRTC voice permissions, and Server URL switching. Push to GitHub to publish pre-built APKs automatically via the Build Android APK workflow.`}
+                        : `Includes built-in SHA-256 APK updates, multi-file uploads, WebRTC voice permissions, and Server URL switching. Push to GitHub to publish pre-built APKs alongside the Desktop binaries in a single unified release.`}
                     </p>
                   </div>
                   <div className="flex items-center gap-2 shrink-0">
@@ -689,7 +689,7 @@ export function DesktopAppModal({ token, onClose }: DesktopAppModalProps) {
                 <div className="pt-2 border-t border-[var(--rn-border)] flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                   <div className="space-y-0.5 min-w-0">
                     <div className="text-xs font-semibold text-[var(--rn-text-primary)]">
-                      Android Studio / Gradle Source Project (v{androidManifest?.androidAppVersion || '2.5.4'})
+                      Android Studio / Gradle Source Project (v{androidManifest?.androidAppVersion || '2.5.5'})
                     </div>
                     <p className="text-[11px] text-[var(--rn-text-muted)] leading-relaxed">
                       Lightweight native Kotlin WebView project (<code className="font-mono text-[11px] text-[var(--rn-text-secondary)]">com.relaynas.app</code>) pre-configured with your server URL and custom launcher icons.
@@ -776,7 +776,7 @@ export function DesktopAppModal({ token, onClose }: DesktopAppModalProps) {
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                   <div className="space-y-1 min-w-0">
                     <div className="text-sm font-semibold text-[var(--rn-text-primary)]">
-                      RelayNAS Rust Source Bundle for {rustMeta.label} (v{releaseManifest?.desktopShellVersion || '2.5.4'})
+                      RelayNAS Rust Source Bundle for {rustMeta.label} (v{releaseManifest?.desktopShellVersion || '2.5.5'})
                     </div>
                     <p className="text-xs text-[var(--rn-text-muted)] leading-relaxed">
                       Zero Node.js or Electron — compiled Rust (<code className="font-mono text-[11px] text-[var(--rn-text-secondary)]">tao</code> +{' '}

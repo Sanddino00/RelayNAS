@@ -10,6 +10,7 @@ import {
   normalizeGithubRepo,
   parseSha256Sums,
   selectAndroidReleaseAsset,
+  selectLatestReleaseWithAsset,
   selectReleaseAssetForPlatform,
 } from './updates';
 import { parseNativeDesktopEvent, serializeRustHostAction } from '../shared/desktopBridge';
@@ -187,6 +188,38 @@ test('parseSha256Sums and selectReleaseAssetForPlatform parse CI release artifac
       { name: 'custom-release.apk', browser_download_url: 'https://github.com/c', size: 3_000_000 },
     ])?.name,
     'custom-release.apk'
+  );
+
+  const releases = [
+    {
+      tag_name: 'desktop-v2.5.4',
+      html_url: 'https://github.com/Sanddino00/RelayNAS/releases/tag/desktop-v2.5.4',
+      published_at: '2026-12-29T16:50:00Z',
+      assets: [{ name: 'RelayNAS-Windows-x64.exe', browser_download_url: 'https://github.com/w4', size: 4_000_000 }],
+    },
+    {
+      tag_name: 'android-v2.5.4',
+      html_url: 'https://github.com/Sanddino00/RelayNAS/releases/tag/android-v2.5.4',
+      published_at: '2026-12-29T17:27:00Z',
+      assets: [{ name: 'RelayNAS-Android.apk', browser_download_url: 'https://github.com/a4', size: 2_200_000 }],
+    },
+    {
+      tag_name: 'v2.5.5',
+      html_url: 'https://github.com/Sanddino00/RelayNAS/releases/tag/v2.5.5',
+      published_at: '2026-12-29T17:35:00Z',
+      assets: [
+        { name: 'RelayNAS-Windows-x64.exe', browser_download_url: 'https://github.com/w5', size: 4_100_000 },
+        { name: 'RelayNAS-Android.apk', browser_download_url: 'https://github.com/a5', size: 2_300_000 },
+      ],
+    },
+  ];
+  assert.equal(
+    selectLatestReleaseWithAsset(releases, (a) => Boolean(selectReleaseAssetForPlatform(a, 'windows')))?.tag_name,
+    'v2.5.5'
+  );
+  assert.equal(
+    selectLatestReleaseWithAsset(releases, (a) => Boolean(selectAndroidReleaseAsset(a)))?.tag_name,
+    'v2.5.5'
   );
 });
 
