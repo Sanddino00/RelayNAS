@@ -2270,7 +2270,7 @@ export function AdminDashboard({
                       <div className="p-3.5 rounded-lg bg-[var(--rn-bg-main)] border border-[var(--rn-border)]">
                         <p className="text-[11px] text-[var(--rn-text-muted)]">Running Server Build</p>
                         <p className="mt-1 text-sm font-semibold font-mono text-[var(--rn-text-primary)]">
-                          v{updateStatus?.serverVersion || '2.4.0'}{' '}
+                          v{updateStatus?.serverVersion || '2.5.0'}{' '}
                           <span className="text-xs font-normal text-[var(--rn-text-muted)]">
                             ({(updateStatus?.buildSha || 'local').slice(0, 7)})
                           </span>
@@ -2287,7 +2287,7 @@ export function AdminDashboard({
                       <div className="p-3.5 rounded-lg bg-[var(--rn-bg-main)] border border-[var(--rn-border)]">
                         <p className="text-[11px] text-[var(--rn-text-muted)]">Desktop App Shell</p>
                         <p className="mt-1 text-sm font-semibold font-mono text-[var(--rn-text-primary)]">
-                          v{updateStatus?.desktopShellVersion || '2.4.0'}
+                          v{updateStatus?.desktopShellVersion || '2.5.4'}
                         </p>
                         <p className="mt-0.5 text-[11px] text-[var(--rn-text-muted)] truncate">
                           {updateStatus?.latestDesktopRelease

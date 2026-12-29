@@ -489,7 +489,7 @@ export function DesktopAppModal({ token, onClose }: DesktopAppModalProps) {
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                 <div className="space-y-1 min-w-0">
                   <div className="text-sm font-semibold text-[var(--rn-text-primary)]">
-                    RelayNAS Rust Source Bundle for {rustMeta.label} (v{releaseManifest?.desktopShellVersion || '2.4.0'})
+                    RelayNAS Rust Source Bundle for {rustMeta.label} (v{releaseManifest?.desktopShellVersion || '2.5.4'})
                   </div>
                   <p className="text-xs text-[var(--rn-text-muted)] leading-relaxed">
                     Zero Node.js or Electron — compiled Rust (<code className="font-mono text-[11px] text-[var(--rn-text-secondary)]">tao</code> +{' '}

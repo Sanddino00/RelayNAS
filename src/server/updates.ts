@@ -2,7 +2,7 @@ import type { DesktopPlatform } from './desktopTemplates';
 import { DESKTOP_SHELL_VERSION } from './desktopTemplates';
 
 export const DEFAULT_GITHUB_REPO = 'Sanddino00/RelayNAS';
-export const RELAYNAS_SERVER_VERSION = '2.4.0';
+export const RELAYNAS_SERVER_VERSION = '2.5.0';
 
 const ALLOWED_GITHUB_EXACT_HOSTS = new Set([
   'github.com',
