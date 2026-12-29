@@ -173,6 +173,7 @@ import {
   buildDesktopUpdateManifest,
   buildServerUpdateStatus,
   clearUpdateCache,
+  fetchVerifiedGithubReleaseResponse,
   isAllowedGithubDownloadUrl,
   normalizeGithubRepo,
 } from './src/server/updates';
@@ -6830,7 +6831,10 @@ app.get('/api/desktop/download-release', async (req, res) => {
   const platform = normalizeDesktopPlatform(req.query.platform || req.query.os);
   try {
     const repo = ctx.config.githubRepo || DEFAULT_GITHUB_REPO;
-    const manifest = await buildDesktopUpdateManifest(repo, platform, null, false);
+    let manifest = await buildDesktopUpdateManifest(repo, platform, null, false);
+    if (!manifest.hasPrebuiltBinary || !manifest.directGithubUrl || !isAllowedGithubDownloadUrl(manifest.directGithubUrl)) {
+      manifest = await buildDesktopUpdateManifest(repo, platform, null, true);
+    }
     if (!manifest.hasPrebuiltBinary || !manifest.directGithubUrl || !isAllowedGithubDownloadUrl(manifest.directGithubUrl)) {
       res.status(404).json({
         error: 'No pre-built desktop release binary is published on GitHub yet. Push to GitHub or trigger the Build Desktop workflow first.',
@@ -6838,45 +6842,38 @@ app.get('/api/desktop/download-release', async (req, res) => {
       return;
     }
 
-    const headers: Record<string, string> = {
-      Accept: 'application/octet-stream',
-      'User-Agent': `RelayNAS-Server/${manifest.serverVersion}`,
-    };
-    const envToken = process.env.GITHUB_TOKEN?.trim();
-    if (envToken) {
-      headers.Authorization = `Bearer ${envToken}`;
+    const userAgent = `RelayNAS-Server/${manifest.serverVersion}`;
+    const envToken = process.env.GITHUB_TOKEN?.trim() || null;
+    let download = await fetchVerifiedGithubReleaseResponse({
+      browserDownloadUrl: manifest.directGithubUrl,
+      apiAssetUrl: manifest.apiAssetUrl || null,
+      userAgent,
+      githubToken: envToken,
+    });
+
+    // If cached release URL was stale (e.g. re-uploaded release asset), force-refresh manifest once and retry
+    if (!download.ok) {
+      const refreshed = await buildDesktopUpdateManifest(repo, platform, null, true);
+      if (refreshed.hasPrebuiltBinary && refreshed.directGithubUrl && isAllowedGithubDownloadUrl(refreshed.directGithubUrl)) {
+        manifest = refreshed;
+        download = await fetchVerifiedGithubReleaseResponse({
+          browserDownloadUrl: refreshed.directGithubUrl,
+          apiAssetUrl: refreshed.apiAssetUrl || null,
+          userAgent,
+          githubToken: envToken,
+        });
+      }
     }
 
-    // Manually validate redirect chain so only official GitHub release hosts are ever contacted
-    let currentUrl = manifest.directGithubUrl;
-    let upstream: globalThis.Response | null = null;
-    for (let hops = 0; hops < 5; hops += 1) {
-      if (!isAllowedGithubDownloadUrl(currentUrl)) {
-        res.status(502).json({ error: 'Blocked redirect to non-GitHub host.' });
-        return;
-      }
-      const attempt = await fetch(currentUrl, {
-        headers: hops === 0 ? headers : { 'User-Agent': headers['User-Agent'] },
-        redirect: 'manual',
-      });
-      if (attempt.status >= 300 && attempt.status < 400) {
-        const location = attempt.headers.get('location');
-        if (!location) {
-          res.status(502).json({ error: 'Invalid redirect from GitHub release asset.' });
-          return;
-        }
-        currentUrl = new URL(location, currentUrl).toString();
-        continue;
-      }
-      upstream = attempt;
-      break;
-    }
-
-    if (!upstream || !upstream.ok || !upstream.body) {
-      res.status(502).json({ error: `Unable to download release binary from GitHub (HTTP ${upstream?.status || 502}).` });
+    if (!download.ok || !download.response || !download.response.body) {
+      const errMsg = download.error || 'Unable to download release binary from GitHub.';
+      console.warn(`[RelayNAS] Desktop release proxy failed (${platform}): ${errMsg}`);
+      res.status(502).json({ error: errMsg });
       return;
     }
 
+    const upstream = download.response;
+    const upstreamBody = download.response.body;
     const downloadFilename =
       platform === 'windows' ? 'RelayNAS.exe' : platform === 'macos' ? 'RelayNAS-macOS' : 'RelayNAS-Linux';
     res.setHeader('Content-Type', 'application/octet-stream');
@@ -6889,7 +6886,7 @@ app.get('/api/desktop/download-release', async (req, res) => {
       res.setHeader('Content-Length', contentLength);
     }
 
-    const reader = upstream.body.getReader();
+    const reader = upstreamBody.getReader();
     try {
       while (true) {
         const { done, value } = await reader.read();

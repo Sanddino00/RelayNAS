@@ -4,15 +4,20 @@ import { DESKTOP_SHELL_VERSION } from './desktopTemplates';
 export const DEFAULT_GITHUB_REPO = 'Sanddino00/RelayNAS';
 export const RELAYNAS_SERVER_VERSION = '2.4.0';
 
-const ALLOWED_GITHUB_DOWNLOAD_HOSTS = new Set([
+const ALLOWED_GITHUB_EXACT_HOSTS = new Set([
   'github.com',
   'api.github.com',
-  'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
+  'codeload.github.com',
+  'uploads.github.com',
+  'releaseassetproduction.blob.core.windows.net',
 ]);
+
+const GITHUB_USERCONTENT_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.githubusercontent\.com$/;
+const GITHUB_S3_RELEASE_HOST_RE = /^github-production-release-asset-[a-z0-9-]+\.s3(?:\.[a-z0-9-]+)?\.amazonaws\.com$/;
 
 export interface GithubReleaseAsset {
   name: string;
+  url?: string;
   browser_download_url: string;
   size: number;
   content_type?: string;
@@ -41,6 +46,7 @@ export interface DesktopUpdateManifest {
   releaseUrl: string;
   downloadUrl: string | null;
   directGithubUrl: string | null;
+  apiAssetUrl?: string | null;
   assetName: string | null;
   fileSize: number | null;
   sha256: string | null;
@@ -117,18 +123,200 @@ export function getGhcrImageForRepo(repo: string): string {
 
 /**
  * Strict SSRF guard for GitHub release binary downloads and redirects.
- * Only permits HTTPS URLs hosted on official GitHub release domains.
+ * Only permits HTTPS URLs hosted on official GitHub release domains and their
+ * signed release-asset storage CDNs (*.githubusercontent.com, GitHub Azure/S3 asset buckets).
  */
 export function isAllowedGithubDownloadUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     if (parsed.protocol !== 'https:') return false;
     if (parsed.username || parsed.password) return false;
-    const host = parsed.hostname.toLowerCase();
-    return ALLOWED_GITHUB_DOWNLOAD_HOSTS.has(host);
+    const host = parsed.hostname.toLowerCase().replace(/\.$/, '');
+    if (ALLOWED_GITHUB_EXACT_HOSTS.has(host)) return true;
+    if (GITHUB_USERCONTENT_HOST_RE.test(host)) return true;
+    if (GITHUB_S3_RELEASE_HOST_RE.test(host)) return true;
+    return false;
   } catch {
     return false;
   }
+}
+
+export interface GithubReleaseDownloadResult {
+  ok: boolean;
+  response?: globalThis.Response;
+  finalUrl?: string;
+  status: number;
+  error?: string;
+  blockedHost?: string;
+}
+
+/**
+ * Fetches a GitHub Release binary while manually validating every redirect hop against
+ * isAllowedGithubDownloadUrl. Only sends GITHUB_TOKEN to api.github.com on hop 0 and
+ * strips credentials on every subsequent CDN redirect. Retries once on transient 5xx/network errors.
+ */
+export async function fetchVerifiedGithubReleaseResponse(opts: {
+  browserDownloadUrl: string;
+  apiAssetUrl?: string | null;
+  userAgent: string;
+  githubToken?: string | null;
+  fetchImpl?: typeof fetch;
+  maxHops?: number;
+  timeoutMs?: number;
+}): Promise<GithubReleaseDownloadResult> {
+  const fetchFn = opts.fetchImpl || fetch;
+  const maxHops = opts.maxHops ?? 8;
+  const timeoutMs = opts.timeoutMs ?? 30_000;
+  const cleanToken = opts.githubToken?.trim() || '';
+
+  // Prefer GitHub API asset endpoint ONLY when a token is configured (needed for private repos);
+  // never send Authorization: Bearer to github.com web download URLs or signed CDN URLs.
+  const startUrls: Array<{ url: string; useToken: boolean }> = [];
+  if (cleanToken && opts.apiAssetUrl && isAllowedGithubDownloadUrl(opts.apiAssetUrl)) {
+    try {
+      if (new URL(opts.apiAssetUrl).hostname.toLowerCase() === 'api.github.com') {
+        startUrls.push({ url: opts.apiAssetUrl, useToken: true });
+      }
+    } catch {
+      // ignore invalid apiAssetUrl
+    }
+  }
+  if (isAllowedGithubDownloadUrl(opts.browserDownloadUrl)) {
+    startUrls.push({ url: opts.browserDownloadUrl, useToken: false });
+  }
+
+  if (startUrls.length === 0) {
+    return {
+      ok: false,
+      status: 502,
+      error: 'Release binary URL is not an allowed GitHub HTTPS host.',
+    };
+  }
+
+  let lastResult: GithubReleaseDownloadResult = {
+    ok: false,
+    status: 502,
+    error: 'Unable to download release binary from GitHub.',
+  };
+
+  for (const candidate of startUrls) {
+    for (let attemptNum = 0; attemptNum < 2; attemptNum += 1) {
+      let currentUrl = candidate.url;
+      let hopFailed = false;
+      let shouldRetry = false;
+
+      for (let hops = 0; hops < maxHops; hops += 1) {
+        if (!isAllowedGithubDownloadUrl(currentUrl)) {
+          let blockedHost = 'unknown';
+          try {
+            blockedHost = new URL(currentUrl).hostname;
+          } catch {
+            // ignore
+          }
+          return {
+            ok: false,
+            status: 502,
+            blockedHost,
+            error: `Blocked redirect to non-GitHub host (${blockedHost}).`,
+          };
+        }
+
+        const headers: Record<string, string> = {
+          'User-Agent': opts.userAgent,
+        };
+        if (hops === 0) {
+          headers.Accept = 'application/octet-stream';
+          if (candidate.useToken && cleanToken) {
+            headers.Authorization = `Bearer ${cleanToken}`;
+            headers['X-GitHub-Api-Version'] = '2022-11-28';
+          }
+        }
+
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), timeoutMs);
+        let resp: globalThis.Response;
+        try {
+          resp = await fetchFn(currentUrl, {
+            headers,
+            redirect: 'manual',
+            signal: controller.signal,
+          });
+        } catch (err) {
+          clearTimeout(timer);
+          const msg = err instanceof Error ? err.message : 'Network error contacting GitHub';
+          lastResult = {
+            ok: false,
+            status: 502,
+            error: `Failed to reach GitHub release CDN: ${msg}`,
+          };
+          hopFailed = true;
+          shouldRetry = true;
+          break;
+        }
+        clearTimeout(timer);
+
+        if (resp.status >= 300 && resp.status < 400) {
+          const location = resp.headers.get('location');
+          if (!location) {
+            lastResult = {
+              ok: false,
+              status: 502,
+              error: 'Invalid redirect (missing Location header) from GitHub release asset.',
+            };
+            hopFailed = true;
+            break;
+          }
+          try {
+            currentUrl = new URL(location, currentUrl).toString();
+          } catch {
+            lastResult = {
+              ok: false,
+              status: 502,
+              error: 'Malformed redirect URL from GitHub release asset.',
+            };
+            hopFailed = true;
+            break;
+          }
+          continue;
+        }
+
+        if (resp.ok && resp.body) {
+          return {
+            ok: true,
+            response: resp,
+            finalUrl: currentUrl,
+            status: resp.status,
+          };
+        }
+
+        let host = 'github';
+        try {
+          host = new URL(currentUrl).hostname;
+        } catch {
+          // ignore
+        }
+        lastResult = {
+          ok: false,
+          status: 502,
+          error: `Unable to download release binary from ${host} (HTTP ${resp.status}).`,
+        };
+        hopFailed = true;
+        shouldRetry = resp.status >= 500 || resp.status === 429;
+        break;
+      }
+
+      if (!hopFailed) {
+        lastResult = {
+          ok: false,
+          status: 502,
+          error: 'Too many redirects while downloading release binary from GitHub.',
+        };
+      }
+      if (!shouldRetry) break;
+    }
+  }
+
+  return lastResult;
 }
 
 export function extractSemverFromTag(raw: string): string {
@@ -245,24 +433,23 @@ async function fetchJsonWithTimeout<T>(url: string, timeoutMs = 8000): Promise<{
   }
 }
 
-async function fetchTextWithTimeout(url: string, timeoutMs = 8000): Promise<string | null> {
-  if (!isAllowedGithubDownloadUrl(url)) return null;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+async function fetchTextWithTimeout(
+  url: string,
+  apiAssetUrl?: string | null,
+  timeoutMs = 8000
+): Promise<string | null> {
+  const result = await fetchVerifiedGithubReleaseResponse({
+    browserDownloadUrl: url,
+    apiAssetUrl,
+    userAgent: `RelayNAS-Server/${RELAYNAS_SERVER_VERSION}`,
+    githubToken: process.env.GITHUB_TOKEN,
+    timeoutMs,
+  });
+  if (!result.ok || !result.response) return null;
   try {
-    const res = await fetch(url, {
-      headers: buildGithubHeaders(),
-      signal: controller.signal,
-      redirect: 'follow',
-    });
-    if (!res.ok || !isAllowedGithubDownloadUrl(res.url || url)) {
-      return null;
-    }
-    return await res.text();
+    return await result.response.text();
   } catch {
     return null;
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -316,7 +503,7 @@ export async function getCachedGithubRepoState(
         const sumsAsset = release.assets.find((a) => a.name === 'SHA256SUMS.txt');
 
         if (manifestAsset && isAllowedGithubDownloadUrl(manifestAsset.browser_download_url)) {
-          const text = await fetchTextWithTimeout(manifestAsset.browser_download_url);
+          const text = await fetchTextWithTimeout(manifestAsset.browser_download_url, manifestAsset.url);
           if (text) {
             try {
               const parsed = JSON.parse(text) as {
@@ -339,7 +526,7 @@ export async function getCachedGithubRepoState(
           sumsAsset &&
           isAllowedGithubDownloadUrl(sumsAsset.browser_download_url)
         ) {
-          const sumsText = await fetchTextWithTimeout(sumsAsset.browser_download_url);
+          const sumsText = await fetchTextWithTimeout(sumsAsset.browser_download_url, sumsAsset.url);
           if (sumsText) {
             shaMap = parseSha256Sums(sumsText);
           }
@@ -391,8 +578,9 @@ export async function buildDesktopUpdateManifest(
   const asset = release?.assets ? selectReleaseAssetForPlatform(release.assets, platform) : null;
   const hasDirectBinary = Boolean(asset && isAllowedGithubDownloadUrl(asset.browser_download_url));
   const releaseVersion = release ? extractSemverFromTag(release.tag_name) : DESKTOP_SHELL_VERSION;
-  const latestVersion =
-    compareSemver(releaseVersion, DESKTOP_SHELL_VERSION) >= 0
+  const latestVersion = hasDirectBinary
+    ? releaseVersion
+    : compareSemver(releaseVersion, DESKTOP_SHELL_VERSION) >= 0
       ? releaseVersion
       : DESKTOP_SHELL_VERSION;
 
@@ -415,6 +603,7 @@ export async function buildDesktopUpdateManifest(
     releaseUrl: release?.html_url || `https://github.com/${repo}/releases`,
     downloadUrl: hasDirectBinary ? `/api/desktop/download-release?platform=${platform}` : null,
     directGithubUrl: hasDirectBinary && asset ? asset.browser_download_url : null,
+    apiAssetUrl: hasDirectBinary && asset?.url ? asset.url : null,
     assetName: asset?.name || null,
     fileSize: asset?.size || null,
     sha256: asset ? state.shaMap[asset.name] || null : null,

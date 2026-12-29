@@ -227,7 +227,7 @@ test('generateDesktopBundleFiles preserves hardened Electron and Tauri v2 source
 });
 
 test('Rust desktop app opens first-run setup when serverUrl is placeholder, missing, or deleted and updates allowed origin dynamically', () => {
-  assert.equal(DESKTOP_SHELL_VERSION, '2.5.0');
+  assert.equal(DESKTOP_SHELL_VERSION, '2.5.1');
 
   const rustPlaceholder = generateDesktopArchiveEntries('https://chat.yourdomain.com', 'rust', 'windows');
   const mainRsEntry = rustPlaceholder.find((e) => e.path === 'src/main.rs');
@@ -237,6 +237,11 @@ test('Rust desktop app opens first-run setup when serverUrl is placeholder, miss
   // Config resilience: deleting serverUrl from server-config.json must deserialize cleanly
   assert.ok(mainRs.includes('#[derive(Debug, Clone, Serialize, Deserialize, Default)]'));
   assert.ok(mainRs.includes('#[serde(default)]\n    server_url: String,'));
+
+  // Updater resilience: direct GitHub HTTPS fallback + JSON error extraction
+  assert.ok(mainRs.includes('direct_github_url: Option<String>'));
+  assert.ok(mainRs.includes('fn is_allowed_github_release_url(raw: &str) -> bool'));
+  assert.ok(mainRs.includes('fn format_ureq_error(err: ureq::Error) -> String'));
 
   // Placeholder & empty URL detection + bare subdomain normalization
   assert.ok(mainRs.includes('fn is_placeholder_or_empty_url(raw: &str) -> bool'));

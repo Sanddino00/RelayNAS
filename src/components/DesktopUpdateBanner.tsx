@@ -78,6 +78,13 @@ export function DesktopUpdateBanner() {
   const isBusy = banner.state === 'downloading' || banner.state === 'restarting';
   const isError = banner.state === 'error';
   const isUpToDate = banner.state === 'up_to_date';
+  const ua = typeof navigator !== 'undefined' ? navigator.userAgent.toLowerCase() : '';
+  const detectedPlatform = ua.includes('mac') ? 'macos' : ua.includes('linux') ? 'linux' : 'windows';
+  const manualDownloadHref = `/api/desktop/download-release?platform=${detectedPlatform}`;
+  const safeExternalReleaseUrl =
+    banner.releaseUrl && /^https:\/\/github\.com\//i.test(banner.releaseUrl)
+      ? banner.releaseUrl
+      : null;
 
   return (
     <div
@@ -104,7 +111,7 @@ export function DesktopUpdateBanner() {
       </div>
 
       <div className="flex-1 min-w-0 space-y-2">
-        <p className="font-medium leading-snug">{banner.message}</p>
+        <p className="font-medium leading-snug break-words">{banner.message}</p>
         {banner.state === 'available' && (
           <div className="flex items-center gap-2">
             {canSelfUpdate ? (
@@ -117,7 +124,7 @@ export function DesktopUpdateBanner() {
               </button>
             ) : (
               <a
-                href="/api/desktop/download-release"
+                href={manualDownloadHref}
                 className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[var(--rn-accent)] hover:bg-[var(--rn-accent-hover)] text-white font-semibold text-[11px]"
               >
                 Download v{banner.version}
@@ -130,6 +137,29 @@ export function DesktopUpdateBanner() {
             >
               Later
             </button>
+          </div>
+        )}
+        {isError && (
+          <div className="flex flex-wrap items-center gap-2">
+            {canSelfUpdate && (
+              <button
+                type="button"
+                onClick={() => triggerRustUpdateInstall()}
+                className="px-2.5 py-1 rounded-lg bg-[#DC2626]/25 hover:bg-[#DC2626]/35 border border-[#DC2626]/40 text-[#FECACA] font-semibold text-[11px]"
+              >
+                Retry Update
+              </button>
+            )}
+            {safeExternalReleaseUrl && (
+              <a
+                href={safeExternalReleaseUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-[#FECACA] font-medium text-[11px]"
+              >
+                Open GitHub Release
+              </a>
+            )}
           </div>
         )}
       </div>

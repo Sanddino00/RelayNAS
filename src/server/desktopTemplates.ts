@@ -1,6 +1,6 @@
 import { generateRelayNasIco, generateRelayNasIconPng, RELAYNAS_ICON_SVG } from './desktopIcon';
 
-export const DESKTOP_SHELL_VERSION = '2.5.0';
+export const DESKTOP_SHELL_VERSION = '2.5.1';
 
 export type DesktopEngine = 'rust' | 'ready' | 'electron' | 'tauri';
 export type DesktopPlatform = 'windows' | 'macos' | 'linux';
@@ -1592,6 +1592,8 @@ struct UpdateManifestResponse {
     #[serde(default)]
     download_url: Option<String>,
     #[serde(default)]
+    direct_github_url: Option<String>,
+    #[serde(default)]
     sha256: Option<String>,
 }
 
@@ -2012,18 +2014,60 @@ fn fetch_update_manifest(server_url: &str, force: bool) -> Result<UpdateManifest
         .map_err(|e| format!("Invalid update manifest: {e}"))
 }
 
-fn download_and_stage_update(server_url: &str, manifest: &UpdateManifestResponse) -> Result<PathBuf, String> {
-    let rel_path = manifest
-        .download_url
-        .as_deref()
-        .ok_or_else(|| "No direct binary download URL available.".to_string())?;
-    let download_url = if rel_path.starts_with("http://") || rel_path.starts_with("https://") {
-        rel_path.to_string()
-    } else {
-        format!("{}{}", server_url.trim_end_matches('/'), rel_path)
+fn is_allowed_github_release_url(raw: &str) -> bool {
+    let Some(parsed) = is_valid_http_url(raw) else {
+        return false;
     };
-    if is_valid_http_url(&download_url).is_none() {
-        return Err("Invalid download URL.".to_string());
+    if parsed.scheme() != "https" {
+        return false;
+    }
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    host == "github.com"
+        || host == "api.github.com"
+        || host.ends_with(".githubusercontent.com")
+        || host == "releaseassetproduction.blob.core.windows.net"
+}
+
+fn format_ureq_error(err: ureq::Error) -> String {
+    match err {
+        ureq::Error::Status(code, resp) => {
+            if let Ok(body) = resp.into_string() {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&body) {
+                    if let Some(msg) = parsed.get("error").and_then(|v| v.as_str()) {
+                        let trimmed = msg.trim();
+                        if !trimmed.is_empty() {
+                            return format!("HTTP {code}: {trimmed}");
+                        }
+                    }
+                }
+            }
+            format!("HTTP status code {code}")
+        }
+        other => other.to_string(),
+    }
+}
+
+fn download_and_stage_update(server_url: &str, manifest: &UpdateManifestResponse) -> Result<PathBuf, String> {
+    let mut candidate_urls: Vec<String> = Vec::new();
+    if let Some(rel_path) = manifest.download_url.as_deref() {
+        let proxy_url = if rel_path.starts_with("http://") || rel_path.starts_with("https://") {
+            rel_path.to_string()
+        } else {
+            format!("{}{}", server_url.trim_end_matches('/'), rel_path)
+        };
+        if is_valid_http_url(&proxy_url).is_some() {
+            candidate_urls.push(proxy_url);
+        }
+    }
+    if let Some(gh_url) = manifest.direct_github_url.as_deref() {
+        if is_allowed_github_release_url(gh_url) && !candidate_urls.iter().any(|u| u == gh_url) {
+            candidate_urls.push(gh_url.to_string());
+        }
+    }
+    if candidate_urls.is_empty() {
+        return Err("No direct binary download URL available.".to_string());
     }
 
     let current_exe = std::env::current_exe().map_err(|e| format!("Unable to locate executable: {e}"))?;
@@ -2043,52 +2087,76 @@ fn download_and_stage_update(server_url: &str, manifest: &UpdateManifestResponse
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(120))
         .build();
-    let resp = agent
-        .get(&download_url)
-        .set("User-Agent", &format!("RelayNAS-Desktop/{DESKTOP_VERSION}"))
-        .call()
-        .map_err(|e| format!("Download failed: {e}"))?;
 
-    let mut reader = resp.into_reader();
-    let mut out_file = fs::File::create(&staged_path)
-        .map_err(|e| format!("Cannot write staged update (check folder permissions): {e}"))?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 32768];
-    let mut total_bytes: u64 = 0;
+    let mut last_err = String::from("Download failed.");
+    for download_url in &candidate_urls {
+        let resp = match agent
+            .get(download_url)
+            .set("User-Agent", &format!("RelayNAS-Desktop/{DESKTOP_VERSION}"))
+            .call()
+        {
+            Ok(r) => r,
+            Err(e) => {
+                last_err = format!("Download failed ({}): {}", download_url, format_ureq_error(e));
+                continue;
+            }
+        };
 
-    loop {
-        let n = reader
-            .read(&mut buf)
-            .map_err(|e| format!("Error reading update stream: {e}"))?;
-        if n == 0 {
-            break;
-        }
-        out_file
-            .write_all(&buf[..n])
-            .map_err(|e| format!("Error writing update file: {e}"))?;
-        hasher.update(&buf[..n]);
-        total_bytes += n as u64;
-    }
-    out_file.flush().map_err(|e| format!("Failed flushing update file: {e}"))?;
-    drop(out_file);
+        let mut reader = resp.into_reader();
+        let mut out_file = fs::File::create(&staged_path)
+            .map_err(|e| format!("Cannot write staged update (check folder permissions): {e}"))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 32768];
+        let mut total_bytes: u64 = 0;
 
-    if total_bytes < 100_000 {
-        let _ = fs::remove_file(&staged_path);
-        return Err("Downloaded update file appears incomplete.".to_string());
-    }
-
-    if let Some(expected) = manifest.sha256.as_deref() {
-        let expected_clean = expected.trim().to_lowercase();
-        if expected_clean.len() == 64 {
-            let actual_hex: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
-            if actual_hex != expected_clean {
-                let _ = fs::remove_file(&staged_path);
-                return Err("SHA-256 verification failed. Update aborted for safety.".to_string());
+        let mut stream_err: Option<String> = None;
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Err(e) = out_file.write_all(&buf[..n]) {
+                        stream_err = Some(format!("Error writing update file: {e}"));
+                        break;
+                    }
+                    hasher.update(&buf[..n]);
+                    total_bytes += n as u64;
+                }
+                Err(e) => {
+                    stream_err = Some(format!("Error reading update stream: {e}"));
+                    break;
+                }
             }
         }
+        let _ = out_file.flush();
+        drop(out_file);
+
+        if let Some(err) = stream_err {
+            let _ = fs::remove_file(&staged_path);
+            last_err = err;
+            continue;
+        }
+
+        if total_bytes < 100_000 {
+            let _ = fs::remove_file(&staged_path);
+            last_err = "Downloaded update file appears incomplete.".to_string();
+            continue;
+        }
+
+        if let Some(expected) = manifest.sha256.as_deref() {
+            let expected_clean = expected.trim().to_lowercase();
+            if expected_clean.len() == 64 {
+                let actual_hex: String = hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect();
+                if actual_hex != expected_clean {
+                    let _ = fs::remove_file(&staged_path);
+                    return Err("SHA-256 verification failed. Update aborted for safety.".to_string());
+                }
+            }
+        }
+
+        return Ok(staged_path);
     }
 
-    Ok(staged_path)
+    Err(last_err)
 }
 
 #[cfg(target_os = "windows")]
@@ -2970,8 +3038,8 @@ fn main() -> wry::Result<()> {
                                             let _ = u_proxy.send_event(UserEvent::UpdateStatus(UpdateStatusEvent {
                                                 state: "error".to_string(),
                                                 message: e,
-                                                version: None,
-                                                release_url: None,
+                                                version: Some(m.latest_version.clone()),
+                                                release_url: if m.release_url.is_empty() { None } else { Some(m.release_url.clone()) },
                                             }));
                                         }
                                     }
@@ -2981,8 +3049,8 @@ fn main() -> wry::Result<()> {
                                     let _ = u_proxy.send_event(UserEvent::UpdateStatus(UpdateStatusEvent {
                                         state: "error".to_string(),
                                         message: e,
-                                        version: None,
-                                        release_url: None,
+                                        version: Some(m.latest_version.clone()),
+                                        release_url: if m.release_url.is_empty() { None } else { Some(m.release_url.clone()) },
                                     }));
                                 }
                             }

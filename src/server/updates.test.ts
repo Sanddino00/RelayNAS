@@ -4,6 +4,7 @@ import {
   DEFAULT_GITHUB_REPO,
   compareSemver,
   extractSemverFromTag,
+  fetchVerifiedGithubReleaseResponse,
   getGhcrImageForRepo,
   isAllowedGithubDownloadUrl,
   normalizeGithubRepo,
@@ -30,8 +31,12 @@ test('normalizeGithubRepo accepts owner/repo and full GitHub URLs and rejects SS
 test('isAllowedGithubDownloadUrl strictly allows only HTTPS official GitHub release hosts', () => {
   assert.equal(
     isAllowedGithubDownloadUrl(
-      'https://github.com/Sanddino00/RelayNAS/releases/download/desktop-v2.4.0/RelayNAS-Windows-x64.exe'
+      'https://github.com/Sanddino00/RelayNAS/releases/download/desktop-v2.5.1/RelayNAS-Windows-x64.exe'
     ),
+    true
+  );
+  assert.equal(
+    isAllowedGithubDownloadUrl('https://api.github.com/repos/Sanddino00/RelayNAS/releases/assets/12345'),
     true
   );
   assert.equal(
@@ -39,16 +44,107 @@ test('isAllowedGithubDownloadUrl strictly allows only HTTPS official GitHub rele
     true
   );
   assert.equal(
+    isAllowedGithubDownloadUrl('https://objects-origin.githubusercontent.com/github-production-release-asset-2e65be/123'),
+    true
+  );
+  assert.equal(
     isAllowedGithubDownloadUrl('https://release-assets.githubusercontent.com/asset/123'),
     true
   );
+  assert.equal(
+    isAllowedGithubDownloadUrl('https://releaseassetproduction.blob.core.windows.net/github-production-release-asset-2e65be/123'),
+    true
+  );
+  assert.equal(
+    isAllowedGithubDownloadUrl('https://github-production-release-asset-2e65be.s3.amazonaws.com/123/456'),
+    true
+  );
+  assert.equal(
+    isAllowedGithubDownloadUrl('https://github-production-release-asset-2e65be.s3.us-east-1.amazonaws.com/123/456'),
+    true
+  );
 
-  // Blocked schemes, private hosts, credential injection, and non-GitHub hosts
+  // Blocked schemes, private hosts, credential injection, arbitrary cloud buckets, and spoofed hosts
   assert.equal(isAllowedGithubDownloadUrl('http://github.com/Sanddino00/RelayNAS/releases/download/v1/a.exe'), false);
   assert.equal(isAllowedGithubDownloadUrl('https://user:pass@github.com/Sanddino00/RelayNAS'), false);
   assert.equal(isAllowedGithubDownloadUrl('https://127.0.0.1/RelayNAS.exe'), false);
   assert.equal(isAllowedGithubDownloadUrl('https://169.254.169.254/latest/meta-data'), false);
   assert.equal(isAllowedGithubDownloadUrl('https://evil-github.com/RelayNAS.exe'), false);
+  assert.equal(isAllowedGithubDownloadUrl('https://evil.githubusercontent.com.attacker.com/RelayNAS.exe'), false);
+  assert.equal(isAllowedGithubDownloadUrl('https://attacker.blob.core.windows.net/RelayNAS.exe'), false);
+  assert.equal(isAllowedGithubDownloadUrl('https://attacker-bucket.s3.amazonaws.com/RelayNAS.exe'), false);
+});
+
+test('fetchVerifiedGithubReleaseResponse validates redirect hops, strips tokens across CDNs, retries transient 5xx, and blocks SSRF redirects', async () => {
+  const seenCalls: Array<{ url: string; auth: string | null }> = [];
+  const fakeRedirectFetch: typeof fetch = async (input, init) => {
+    const url = String(input);
+    const headers = (init?.headers || {}) as Record<string, string>;
+    seenCalls.push({ url, auth: headers.Authorization || null });
+    if (url.startsWith('https://api.github.com/')) {
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://release-assets.githubusercontent.com/github-production-release-asset-1/bin?sig=abc' },
+      });
+    }
+    if (url.startsWith('https://release-assets.githubusercontent.com/')) {
+      return new Response(null, {
+        status: 302,
+        headers: { location: 'https://releaseassetproduction.blob.core.windows.net/github-production-release-asset-1/bin?sig=def' },
+      });
+    }
+    return new Response(new Uint8Array([0x4d, 0x5a, 0x90, 0x00]), {
+      status: 200,
+      headers: { 'content-type': 'application/octet-stream' },
+    });
+  };
+
+  const okRes = await fetchVerifiedGithubReleaseResponse({
+    browserDownloadUrl: 'https://github.com/Sanddino00/RelayNAS/releases/download/desktop-v2.5.1/RelayNAS-Windows-x64.exe',
+    apiAssetUrl: 'https://api.github.com/repos/Sanddino00/RelayNAS/releases/assets/999',
+    userAgent: 'RelayNAS-Test/1.0',
+    githubToken: 'ghp_secret_test_token',
+    fetchImpl: fakeRedirectFetch,
+  });
+
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.status, 200);
+  assert.equal(seenCalls.length, 3);
+  assert.equal(seenCalls[0].auth, 'Bearer ghp_secret_test_token');
+  assert.equal(seenCalls[1].auth, null);
+  assert.equal(seenCalls[2].auth, null);
+
+  // Transient 502 on first attempt succeeds on retry
+  let retryCalls = 0;
+  const flakyFetch: typeof fetch = async () => {
+    retryCalls += 1;
+    if (retryCalls === 1) {
+      return new Response('Bad Gateway', { status: 502 });
+    }
+    return new Response('binary-ok', { status: 200 });
+  };
+  const retryRes = await fetchVerifiedGithubReleaseResponse({
+    browserDownloadUrl: 'https://github.com/Sanddino00/RelayNAS/releases/download/desktop-v2.5.1/RelayNAS-Windows-x64.exe',
+    userAgent: 'RelayNAS-Test/1.0',
+    fetchImpl: flakyFetch,
+  });
+  assert.equal(retryRes.ok, true);
+  assert.equal(retryCalls, 2);
+
+  // Redirect to internal metadata IP is blocked immediately
+  const ssrfFetch: typeof fetch = async () =>
+    new Response(null, {
+      status: 302,
+      headers: { location: 'https://169.254.169.254/latest/meta-data' },
+    });
+  const blockedRes = await fetchVerifiedGithubReleaseResponse({
+    browserDownloadUrl: 'https://github.com/Sanddino00/RelayNAS/releases/download/desktop-v2.5.1/RelayNAS-Windows-x64.exe',
+    userAgent: 'RelayNAS-Test/1.0',
+    fetchImpl: ssrfFetch,
+  });
+  assert.equal(blockedRes.ok, false);
+  assert.equal(blockedRes.blockedHost, '169.254.169.254');
+  assert.match(blockedRes.error || '', /Blocked redirect to non-GitHub host/);
 });
 
 test('compareSemver and extractSemverFromTag order desktop release versions accurately', () => {
@@ -85,15 +181,15 @@ test('desktopBridge parses update_status native events and serializes updater ac
   const parsed = parseNativeDesktopEvent({
     type: 'update_status',
     state: 'available',
-    message: 'RelayNAS Desktop v2.5.0 is ready to install.',
-    version: '2.5.0',
+    message: 'RelayNAS Desktop v2.5.1 is ready to install.',
+    version: '2.5.1',
     releaseUrl: 'https://github.com/Sanddino00/RelayNAS/releases',
   });
   assert.deepEqual(parsed, {
     type: 'update_status',
     state: 'available',
-    message: 'RelayNAS Desktop v2.5.0 is ready to install.',
-    version: '2.5.0',
+    message: 'RelayNAS Desktop v2.5.1 is ready to install.',
+    version: '2.5.1',
     releaseUrl: 'https://github.com/Sanddino00/RelayNAS/releases',
   });
   assert.equal(parseNativeDesktopEvent({ type: 'update_status', state: 'bogus' }), null);

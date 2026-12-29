@@ -2128,19 +2128,22 @@ export default function App() {
 
   if (!token || !user) {
     return (
-      <AuthScreen
-        needsAdminSetup={needsAdminSetup}
-        reauthNotice={reauthNotice}
-        onDismissReauthNotice={() => setReauthNotice(null)}
-        onAuthenticated={(newToken, newUser, rememberMe) => {
-          setReauthNotice(null);
-          saveStoredSessionToken(newToken, rememberMe);
-          setToken(newToken);
-          setUser(newUser);
-          setNeedsAdminSetup(false);
-          setView('chat');
-        }}
-      />
+      <>
+        <AuthScreen
+          needsAdminSetup={needsAdminSetup}
+          reauthNotice={reauthNotice}
+          onDismissReauthNotice={() => setReauthNotice(null)}
+          onAuthenticated={(newToken, newUser, rememberMe) => {
+            setReauthNotice(null);
+            saveStoredSessionToken(newToken, rememberMe);
+            setToken(newToken);
+            setUser(newUser);
+            setNeedsAdminSetup(false);
+            setView('chat');
+          }}
+        />
+        <DesktopUpdateBanner />
+      </>
     );
   }
 
