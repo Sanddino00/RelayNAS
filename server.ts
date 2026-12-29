@@ -86,6 +86,10 @@ import {
   setMemberRoles,
 } from './src/server/db';
 import {
+  isSafeInlinePreviewMime,
+  queryAdminAttachments,
+} from './src/server/adminFileBrowser';
+import {
   evaluateIncomingMessageForBot,
   handleBotCommandIfApplicable,
   handleBotMemberJoined,
@@ -6410,6 +6414,169 @@ app.patch('/api/admin/storage', requireAdmin, (req: AuthedRequest, res) => {
       error: err instanceof Error ? err.message : 'Unable to update NAS storage paths.',
     });
   }
+});
+
+// Admin-only Attachment File Browser (strictly requireAdmin)
+app.get('/api/admin/attachments', requireAdmin, (req: AuthedRequest, res) => {
+  try {
+    const result = queryAdminAttachments(ctx.db, ctx.config.attachmentsDir, {
+      q: typeof req.query.q === 'string' ? req.query.q : undefined,
+      category: typeof req.query.category === 'string' ? req.query.category : undefined,
+      scope: typeof req.query.scope === 'string' ? req.query.scope : undefined,
+      serverId: typeof req.query.serverId === 'string' ? req.query.serverId : undefined,
+      uploaderId: typeof req.query.uploaderId === 'string' ? req.query.uploaderId : undefined,
+      sort: typeof req.query.sort === 'string' ? req.query.sort : undefined,
+      limit: req.query.limit !== undefined ? Number(req.query.limit) : undefined,
+      offset: req.query.offset !== undefined ? Number(req.query.offset) : undefined,
+    });
+    res.json(result);
+  } catch (err) {
+    res.status(500).json({
+      error: err instanceof Error ? err.message : 'Unable to load attachments list.',
+    });
+  }
+});
+
+app.get('/api/admin/attachments/:attachmentId/content', requireAdmin, async (req: AuthedRequest, res) => {
+  const attachmentId = String(req.params.attachmentId || '').trim();
+  const att = ctx.db
+    .prepare('SELECT id, original_name, mime_type, original_size, compressed_size, stored_filename FROM attachments WHERE id = ?')
+    .get(attachmentId) as Record<string, unknown> | undefined;
+
+  if (!att) {
+    res.status(404).json({ error: 'Attachment not found.' });
+    return;
+  }
+
+  let filePath: string;
+  try {
+    filePath = resolveSafeChildPath(ctx.config.attachmentsDir, String(att.stored_filename));
+  } catch {
+    res.status(400).json({ error: 'Invalid attachment storage path.' });
+    return;
+  }
+
+  if (!fs.existsSync(filePath)) {
+    res.status(404).json({ error: 'Attachment file is missing on NAS volume.' });
+    return;
+  }
+
+  const wantsInline = req.query.inline === '1' || req.query.inline === 'true';
+  const rawMime = String(att.mime_type || 'application/octet-stream');
+  const safeInline = wantsInline && isSafeInlinePreviewMime(rawMime);
+  const safeFilename = String(att.original_name || 'attachment').replace(/["\r\n]/g, '_');
+
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+  res.setHeader('Content-Type', safeInline ? rawMime : 'application/octet-stream');
+  res.setHeader(
+    'Content-Disposition',
+    safeInline ? `inline; filename="${safeFilename}"` : `attachment; filename="${safeFilename}"`
+  );
+  res.setHeader('X-RelayNAS-Compressed-Bytes', String(att.compressed_size));
+  res.setHeader('X-RelayNAS-Original-Bytes', String(att.original_size));
+
+  activeFileTransfers += 1;
+  try {
+    const effectiveKbps = computeEffectiveBandwidthKbps(
+      ctx.config.bandwidthLimitKbps,
+      ctx.config.perConnectionLimitKbps,
+      activeFileTransfers
+    );
+    const mem = checkServerMemoryBudget()!;
+    const readStream = fs.createReadStream(filePath, {
+      highWaterMark: mem.recommendedStreamHighWaterMark,
+    });
+    const storedName = String(att.stored_filename || '');
+    const throttle = new ThrottleStream(effectiveKbps);
+    if (storedName.endsWith('.raw')) {
+      await pipeline(readStream, throttle, res);
+    } else {
+      const decompressor = storedName.endsWith('.br')
+        ? zlib.createBrotliDecompress()
+        : zlib.createGunzip();
+      await pipeline(readStream, decompressor, throttle, res);
+    }
+  } catch {
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Failed to stream attachment.' });
+    }
+  } finally {
+    activeFileTransfers = Math.max(0, activeFileTransfers - 1);
+  }
+});
+
+app.delete('/api/admin/attachments/:attachmentId', requireAdmin, (req: AuthedRequest, res) => {
+  const attachmentId = String(req.params.attachmentId || '').trim();
+  const row = ctx.db
+    .prepare('SELECT id, stored_filename FROM attachments WHERE id = ?')
+    .get(attachmentId) as { id: string; stored_filename: string } | undefined;
+
+  if (!row) {
+    res.status(404).json({ error: 'Attachment not found.' });
+    return;
+  }
+
+  const outcome = deleteAttachmentRecordAndFile(
+    ctx.db,
+    ctx.config.attachmentsDir,
+    row.id,
+    row.stored_filename
+  );
+  res.json({
+    ok: true,
+    deletedId: row.id,
+    unlinkedFile: outcome.unlinkedFile,
+    reclaimedBytes: outcome.reclaimedBytes,
+  });
+});
+
+app.post('/api/admin/attachments/bulk-delete', requireAdmin, (req: AuthedRequest, res) => {
+  const body = req.body as { ids?: unknown };
+  if (!Array.isArray(body?.ids) || body.ids.length === 0) {
+    res.status(400).json({ error: 'Provide at least one attachment ID to delete.' });
+    return;
+  }
+  const cleanIds = Array.from(
+    new Set(
+      body.ids
+        .filter((v): v is string => typeof v === 'string')
+        .map((v) => v.trim())
+        .filter(Boolean)
+    )
+  ).slice(0, 200);
+
+  if (cleanIds.length === 0) {
+    res.status(400).json({ error: 'No valid attachment IDs provided.' });
+    return;
+  }
+
+  let deletedCount = 0;
+  let unlinkedFiles = 0;
+  let reclaimedBytes = 0;
+  const selectStmt = ctx.db.prepare('SELECT id, stored_filename FROM attachments WHERE id = ?');
+
+  for (const id of cleanIds) {
+    const row = selectStmt.get(id) as { id: string; stored_filename: string } | undefined;
+    if (!row) continue;
+    const outcome = deleteAttachmentRecordAndFile(
+      ctx.db,
+      ctx.config.attachmentsDir,
+      row.id,
+      row.stored_filename
+    );
+    deletedCount += 1;
+    if (outcome.unlinkedFile) unlinkedFiles += 1;
+    reclaimedBytes += outcome.reclaimedBytes;
+  }
+
+  res.json({
+    ok: true,
+    deletedCount,
+    unlinkedFiles,
+    reclaimedBytes,
+  });
 });
 
 app.patch('/api/admin/bandwidth', requireAdmin, (req: AuthedRequest, res) => {

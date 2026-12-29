@@ -17,7 +17,9 @@ import {
   AlertTriangle,
   Radio,
   Cpu,
+  FolderOpen,
 } from 'lucide-react';
+import { AdminFileBrowser } from './AdminFileBrowser';
 import type {
   CleanupPreview,
   CleanupRunResult,
@@ -52,6 +54,7 @@ interface AdminDashboardProps {
 
 type AdminSection =
   | 'overview'
+  | 'files'
   | 'storage'
   | 'cleanup'
   | 'bandwidth'
@@ -695,6 +698,7 @@ export function AdminDashboard({
     icon: React.ComponentType<{ className?: string }>;
   }> = [
     { id: 'overview', label: 'Overview', icon: Server },
+    { id: 'files', label: 'File Browser', icon: FolderOpen },
     { id: 'storage', label: 'Storage & NAS Paths', icon: HardDrive },
     { id: 'cleanup', label: 'Storage Cleanup', icon: Sparkles },
     { id: 'bandwidth', label: 'RAM, Bandwidth & Retention', icon: Gauge },
@@ -839,6 +843,14 @@ export function AdminDashboard({
             </div>
           ) : (
             <>
+              {/* FILE BROWSER */}
+              {section === 'files' && (
+                <AdminFileBrowser
+                  token={token}
+                  onStorageMutated={() => void loadOverview()}
+                />
+              )}
+
               {/* OVERVIEW */}
               {section === 'overview' && (
                 <div className="space-y-6">
