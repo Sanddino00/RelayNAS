@@ -116,6 +116,11 @@ export interface UserProfile {
   globalRole: GlobalRole;
   avatarColor: string;
   iconId: string | null;
+  bannerId?: string | null;
+  bannerColor?: string | null;
+  profileFont?: string;
+  dmReadReceipts?: boolean;
+  serverOrder?: string[];
   bio: string;
   presenceStatus: PresenceStatus;
   customStatus: string;
@@ -134,6 +139,9 @@ export interface PublicUserProfile {
   globalRole: GlobalRole;
   avatarColor: string;
   iconId: string | null;
+  bannerId?: string | null;
+  bannerColor?: string | null;
+  profileFont?: string;
   bio: string;
   presenceStatus: PresenceStatus;
   customStatus: string;
@@ -185,6 +193,9 @@ export interface ServerMember {
   globalRole: GlobalRole;
   avatarColor: string;
   iconId: string | null;
+  bannerId?: string | null;
+  bannerColor?: string | null;
+  profileFont?: string;
   roleId: string | null;
   roleName: string | null;
   roleColor: string | null;
@@ -394,6 +405,7 @@ export interface EncryptedMessage {
   authorDisplayName: string;
   authorAvatarColor: string;
   authorIconId: string | null;
+  authorProfileFont?: string | null;
   authorRoleName: string | null;
   authorRoleColor: string | null;
   authorRoleIconId: string | null;
@@ -514,6 +526,7 @@ export interface EncryptedDmMessage {
   authorDisplayName: string;
   authorAvatarColor: string;
   authorIconId: string | null;
+  authorProfileFont?: string | null;
   authorGlobalRole: GlobalRole;
   ciphertext: string;
   iv: string;
@@ -526,6 +539,23 @@ export interface EncryptedDmMessage {
   reactions: ReactionGroup[];
   createdAt: number;
   expiresAt?: number | null;
+}
+
+export interface ReadStateEntry {
+  lastReadMessageId: string | null;
+  lastReadAt: number;
+}
+
+export interface DmPartnerReadState {
+  lastReadMessageId: string | null;
+  lastReadAt: number;
+  enabled: boolean;
+}
+
+export interface ReadStateSnapshot {
+  channels: Record<string, ReadStateEntry>;
+  dms: Record<string, ReadStateEntry>;
+  dmPartnerReads: Record<string, DmPartnerReadState>;
 }
 
 export interface AuditLogEntry {

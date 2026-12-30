@@ -31,6 +31,7 @@ import {
   type ReactionGroup,
   type ReactionRoleMode,
   type ReactionRolePanel,
+  type ReadStateSnapshot,
   type ServerBanEntry,
   type ServerBotConfig,
   type ServerInvite,
@@ -43,6 +44,8 @@ import {
   type VoiceIceConfig,
 } from '../shared/types';
 import { parseStoredServerThemeConfig } from '../shared/appearance';
+import { normalizeOptionalHexColor, normalizeProfileFont } from '../shared/profileCustomization';
+import { sanitizeServerOrderIds } from '../shared/chatFeatures';
 import {
   DEFAULT_BOT_AUTOMOD,
   sanitizeAutoModConfig,
@@ -757,6 +760,11 @@ export function initSchema(db: DatabaseSync): void {
   }
 
   addColumnIfMissing(db, 'users', 'is_bot', 'INTEGER NOT NULL DEFAULT 0');
+  addColumnIfMissing(db, 'users', 'banner_id', 'TEXT');
+  addColumnIfMissing(db, 'users', 'banner_color', 'TEXT');
+  addColumnIfMissing(db, 'users', 'profile_font', "TEXT NOT NULL DEFAULT 'default'");
+  addColumnIfMissing(db, 'users', 'dm_read_receipts', 'INTEGER NOT NULL DEFAULT 1');
+  addColumnIfMissing(db, 'users', 'server_order_json', "TEXT NOT NULL DEFAULT '[]'");
   addColumnIfMissing(db, 'server_bots', 'icon_id', 'TEXT');
   addColumnIfMissing(db, 'server_bots', 'command_role_locks_json', "TEXT NOT NULL DEFAULT '{}'");
   addColumnIfMissing(db, 'servers', 'theme_json', 'TEXT');
@@ -774,6 +782,17 @@ export function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_server_backgrounds_server ON server_backgrounds(server_id);
     CREATE INDEX IF NOT EXISTS idx_attachments_sha256 ON attachments(sha256);
     CREATE INDEX IF NOT EXISTS idx_attachments_stored_filename ON attachments(stored_filename);
+
+    CREATE TABLE IF NOT EXISTS read_states (
+      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      scope TEXT NOT NULL CHECK(scope IN ('channel', 'dm')),
+      target_id TEXT NOT NULL,
+      last_read_message_id TEXT,
+      last_read_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, scope, target_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_read_states_target ON read_states(scope, target_id);
   `);
 }
 
@@ -982,6 +1001,14 @@ export function rebindDatabasePath(ctx: DatabaseContext, newDbPath: string): voi
 export function mapUserRow(row: Record<string, unknown>, onlineUserIds?: Set<string>): UserProfile {
   const presenceStatus: PresenceStatus = normalizePresenceStatus(row.presence_status);
   const rawOnline = onlineUserIds ? onlineUserIds.has(String(row.id)) : false;
+  let parsedServerOrder: string[] = [];
+  if (typeof row.server_order_json === 'string' && row.server_order_json.trim()) {
+    try {
+      parsedServerOrder = sanitizeServerOrderIds(JSON.parse(row.server_order_json));
+    } catch {
+      parsedServerOrder = [];
+    }
+  }
   return {
     id: String(row.id),
     username: String(row.username),
@@ -990,6 +1017,11 @@ export function mapUserRow(row: Record<string, unknown>, onlineUserIds?: Set<str
     globalRole: row.global_role as GlobalRole,
     avatarColor: String(row.avatar_color || '#0095D5'),
     iconId: row.icon_id ? String(row.icon_id) : null,
+    bannerId: row.banner_id ? String(row.banner_id) : null,
+    bannerColor: normalizeOptionalHexColor(row.banner_color),
+    profileFont: normalizeProfileFont(row.profile_font),
+    dmReadReceipts: row.dm_read_receipts === undefined || row.dm_read_receipts === null ? true : Boolean(Number(row.dm_read_receipts)),
+    serverOrder: parsedServerOrder,
     bio: String(row.bio || ''),
     presenceStatus,
     customStatus: String(row.custom_status || ''),
@@ -1197,6 +1229,7 @@ export function getServerMembers(
   const rows = db
     .prepare(
       `SELECT u.id AS user_id, u.username, u.display_name, u.global_role, u.avatar_color, u.icon_id,
+              u.banner_id, u.banner_color, u.profile_font,
               u.key_fingerprint, u.presence_status, u.custom_status, u.is_bot,
               sm.role_id, sm.timed_out_until, sm.joined_at,
               sr.name AS role_name, sr.color AS role_color, sr.icon_id AS role_icon_id
@@ -1250,6 +1283,9 @@ export function getServerMembers(
       globalRole: r.global_role as GlobalRole,
       avatarColor: String(r.avatar_color || '#0095D5'),
       iconId: r.icon_id ? String(r.icon_id) : null,
+      bannerId: r.banner_id ? String(r.banner_id) : null,
+      bannerColor: normalizeOptionalHexColor(r.banner_color),
+      profileFont: normalizeProfileFont(r.profile_font),
       roleId: primaryRoleId,
       roleName: r.role_name ? String(r.role_name) : null,
       roleColor: r.role_color ? String(r.role_color) : null,
@@ -1376,7 +1412,8 @@ export function getChannelMessages(
 
   const rows = ctx.db
     .prepare(
-      `SELECT m.*, u.username, u.display_name, u.avatar_color, u.icon_id AS author_icon_id, u.global_role, u.is_bot,
+      `SELECT m.*, u.username, u.display_name, u.avatar_color, u.icon_id AS author_icon_id,
+              u.profile_font AS author_profile_font, u.global_role, u.is_bot,
               sr.name AS role_name, sr.color AS role_color, sr.icon_id AS role_icon_id
        FROM messages m
        INNER JOIN users u ON u.id = m.author_id
@@ -1416,6 +1453,7 @@ export function getChannelMessages(
       authorDisplayName: String(r.display_name),
       authorAvatarColor: String(r.avatar_color || '#0095D5'),
       authorIconId: r.author_icon_id ? String(r.author_icon_id) : null,
+      authorProfileFont: normalizeProfileFont(r.author_profile_font),
       authorRoleName: r.role_name ? String(r.role_name) : null,
       authorRoleColor: r.role_color ? String(r.role_color) : null,
       authorRoleIconId: r.role_icon_id ? String(r.role_icon_id) : null,
@@ -1950,7 +1988,8 @@ export function getDmMessages(db: DatabaseSync, threadId: string, limit = 150): 
 
   const rows = db
     .prepare(
-      `SELECT m.*, u.username, u.display_name, u.avatar_color, u.icon_id AS author_icon_id, u.global_role
+      `SELECT m.*, u.username, u.display_name, u.avatar_color, u.icon_id AS author_icon_id,
+              u.profile_font AS author_profile_font, u.global_role
        FROM dm_messages m
        INNER JOIN users u ON u.id = m.author_id
        WHERE m.thread_id = ?
@@ -1986,6 +2025,7 @@ export function getDmMessages(db: DatabaseSync, threadId: string, limit = 150): 
       authorDisplayName: String(r.display_name),
       authorAvatarColor: String(r.avatar_color || '#0095D5'),
       authorIconId: r.author_icon_id ? String(r.author_icon_id) : null,
+      authorProfileFont: normalizeProfileFont(r.author_profile_font),
       authorGlobalRole: r.global_role as GlobalRole,
       ciphertext: String(r.ciphertext),
       iv: String(r.iv),
@@ -3381,6 +3421,105 @@ export function lookupRevokedSessionNotice(
     username: row.username ? String(row.username) : null,
   };
 }
+
+export function upsertReadState(
+  db: DatabaseSync,
+  userId: string,
+  scope: 'channel' | 'dm',
+  targetId: string,
+  lastReadMessageId: string | null,
+  lastReadAt: number
+): { lastReadMessageId: string | null; lastReadAt: number } {
+  const safeAt = Number.isFinite(lastReadAt) && lastReadAt > 0 ? Math.floor(lastReadAt) : Date.now();
+  const now = Date.now();
+  const existing = db
+    .prepare(
+      `SELECT last_read_message_id, last_read_at
+       FROM read_states
+       WHERE user_id = ? AND scope = ? AND target_id = ?`
+    )
+    .get(userId, scope, targetId) as { last_read_message_id: string | null; last_read_at: number } | undefined;
+
+  // Never move the read cursor backwards unless explicitly higher
+  const finalAt = existing ? Math.max(Number(existing.last_read_at || 0), safeAt) : safeAt;
+  const finalMsgId =
+    existing && Number(existing.last_read_at || 0) > safeAt
+      ? existing.last_read_message_id
+      : lastReadMessageId || existing?.last_read_message_id || null;
+
+  db.prepare(
+    `INSERT INTO read_states (user_id, scope, target_id, last_read_message_id, last_read_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(user_id, scope, target_id) DO UPDATE SET
+       last_read_message_id = excluded.last_read_message_id,
+       last_read_at = excluded.last_read_at,
+       updated_at = excluded.updated_at`
+  ).run(userId, scope, targetId, finalMsgId, finalAt, now);
+
+  return { lastReadMessageId: finalMsgId, lastReadAt: finalAt };
+}
+
+export function getReadStateSnapshotForUser(db: DatabaseSync, userId: string): ReadStateSnapshot {
+  const ownRows = db
+    .prepare(
+      `SELECT scope, target_id, last_read_message_id, last_read_at
+       FROM read_states
+       WHERE user_id = ?`
+    )
+    .all(userId) as Array<{
+    scope: string;
+    target_id: string;
+    last_read_message_id: string | null;
+    last_read_at: number;
+  }>;
+
+  const channels: ReadStateSnapshot['channels'] = {};
+  const dms: ReadStateSnapshot['dms'] = {};
+
+  for (const r of ownRows) {
+    const entry = {
+      lastReadMessageId: r.last_read_message_id ? String(r.last_read_message_id) : null,
+      lastReadAt: Number(r.last_read_at || 0),
+    };
+    if (r.scope === 'channel') {
+      channels[String(r.target_id)] = entry;
+    } else if (r.scope === 'dm') {
+      dms[String(r.target_id)] = entry;
+    }
+  }
+
+  const dmPartnerReads: ReadStateSnapshot['dmPartnerReads'] = {};
+  const partnerRows = db
+    .prepare(
+      `SELECT t.id AS thread_id,
+              CASE WHEN t.user_a_id = ? THEN t.user_b_id ELSE t.user_a_id END AS other_id,
+              COALESCE(u.dm_read_receipts, 1) AS other_enabled,
+              rs.last_read_message_id,
+              rs.last_read_at
+       FROM dm_threads t
+       INNER JOIN users u ON u.id = (CASE WHEN t.user_a_id = ? THEN t.user_b_id ELSE t.user_a_id END)
+       LEFT JOIN read_states rs ON rs.user_id = u.id AND rs.scope = 'dm' AND rs.target_id = t.id
+       WHERE t.user_a_id = ? OR t.user_b_id = ?`
+    )
+    .all(userId, userId, userId, userId) as Array<{
+    thread_id: string;
+    other_enabled: number;
+    last_read_message_id: string | null;
+    last_read_at: number | null;
+  }>;
+
+  for (const pr of partnerRows) {
+    const enabled = Boolean(Number(pr.other_enabled));
+    dmPartnerReads[String(pr.thread_id)] = {
+      enabled,
+      lastReadMessageId: enabled && pr.last_read_message_id ? String(pr.last_read_message_id) : null,
+      lastReadAt: enabled && pr.last_read_at ? Number(pr.last_read_at) : 0,
+    };
+  }
+
+  return { channels, dms, dmPartnerReads };
+}
+
 
 
 

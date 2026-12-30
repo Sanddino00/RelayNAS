@@ -55,6 +55,9 @@ import {
   Image as ImageIcon,
   User,
   Smartphone,
+  Forward,
+  CheckCheck,
+  ArrowUp,
 } from 'lucide-react';
 import {
   DEFAULT_MEMBER_PERMISSIONS,
@@ -72,6 +75,7 @@ import {
   type ForumThreadSummary,
   type PresenceStatus,
   type ReactionRoleToggleResult,
+  type ReadStateSnapshot,
   type ServerMember,
   type ServerPermissions,
   type ServerSummary,
@@ -79,6 +83,17 @@ import {
   type VoiceIceConfig,
   type VoiceParticipant,
 } from '../shared/types';
+import {
+  findFirstUnreadMessageId,
+  getDmMessageReadStatus,
+  moveServerIdByStep,
+  parseForwardedPayload,
+  reorderServerIds,
+} from '../shared/chatFeatures';
+import {
+  buildBannerGradient,
+  getProfileFontFamily,
+} from '../shared/profileCustomization';
 import { isUserMentioned, messageMatchesSearch } from '../shared/markdown';
 import {
   classifyAttachmentPreviewKind,
@@ -165,6 +180,7 @@ import { FloatingStreamPlayer, type FloatingStreamEntry } from './FloatingStream
 import { PinnedMessagesDrawer } from './PinnedMessagesDrawer';
 import { MessageEditHistoryModal } from './MessageEditHistoryModal';
 import { MessageContextMenu } from './MessageContextMenu';
+import { ForwardMessageModal, type ForwardSourcePayload } from './ForwardMessageModal';
 import { AppContextMenu, type AppContextMenuItem, type AppContextMenuState } from './AppContextMenu';
 import { RetentionSelector } from './RetentionSelector';
 import { classifyComposerKeyAction } from '../shared/composerKeys';
@@ -275,6 +291,14 @@ interface ChatWorkspaceProps {
   unreadByChannel: Record<string, number>;
   mentionsByChannel: Record<string, number>;
   unreadByDm: Record<string, number>;
+  readStates: ReadStateSnapshot;
+  onMarkRead: (
+    scope: 'channel' | 'dm',
+    targetId: string,
+    lastReadMessageId: string | null,
+    lastReadAt: number
+  ) => void | Promise<void>;
+  onReorderServers: (orderedIds: string[]) => void | Promise<void>;
   dmThreads: DmThreadSummary[];
   activeDmThreadId: string | null;
   dmMessages: EncryptedDmMessage[];
@@ -513,6 +537,9 @@ export function ChatWorkspace({
   unreadByChannel,
   mentionsByChannel,
   unreadByDm,
+  readStates,
+  onMarkRead,
+  onReorderServers,
   dmThreads,
   activeDmThreadId,
   dmMessages,
@@ -600,6 +627,7 @@ export function ChatWorkspace({
     messageId: string;
     authorDisplayName: string;
     plaintext: string;
+    attachments: AttachmentMeta[];
     createdAt: number;
     editedAt: number | null;
     isPinned: boolean;
@@ -609,6 +637,96 @@ export function ChatWorkspace({
     canPin: boolean;
     canDelete: boolean;
   } | null>(null);
+  const [forwardSource, setForwardSource] = useState<ForwardSourcePayload | null>(null);
+  const [draggedServerId, setDraggedServerId] = useState<string | null>(null);
+  const [dragOverServerId, setDragOverServerId] = useState<string | null>(null);
+  const [unreadDividerSnapshot, setUnreadDividerSnapshot] = useState<{
+    convKey: string;
+    lastReadAt: number | null;
+    dismissed: boolean;
+  }>({ convKey: '', lastReadAt: null, dismissed: false });
+  const readStatesRef = useRef<ReadStateSnapshot>(readStates);
+  readStatesRef.current = readStates;
+  const selfBannerUrl = useAuthorizedMediaUrl(
+    user.bannerId ? `/api/icons/${user.bannerId}` : null,
+    token
+  );
+
+  // Track "New Messages" unread divider snapshot per conversation visit & sync read cursor
+  const activeReadScope: 'channel' | 'dm' = navMode === 'dms' ? 'dm' : 'channel';
+  const activeReadTargetId = navMode === 'dms' ? activeDmThreadId : activeChannelId;
+  const activeReadConvKey = activeReadTargetId ? `${activeReadScope}:${activeReadTargetId}` : '';
+
+  useEffect(() => {
+    if (!activeReadConvKey || !activeReadTargetId) {
+      setUnreadDividerSnapshot({ convKey: '', lastReadAt: null, dismissed: false });
+      return;
+    }
+    const storedEntry =
+      activeReadScope === 'dm'
+        ? readStatesRef.current.dms[activeReadTargetId]
+        : readStatesRef.current.channels[activeReadTargetId];
+    setUnreadDividerSnapshot({
+      convKey: activeReadConvKey,
+      lastReadAt: storedEntry?.lastReadAt ?? null,
+      dismissed: false,
+    });
+  }, [activeReadConvKey, activeReadScope, activeReadTargetId]);
+
+  // If readStates finishes hydrating after initial mount for the first open conversation, capture snapshot once
+  useEffect(() => {
+    if (!activeReadConvKey || !activeReadTargetId) return;
+    if (unreadDividerSnapshot.convKey === activeReadConvKey && unreadDividerSnapshot.lastReadAt !== null) {
+      return;
+    }
+    const storedEntry =
+      activeReadScope === 'dm'
+        ? readStates.dms[activeReadTargetId]
+        : readStates.channels[activeReadTargetId];
+    if (storedEntry && storedEntry.lastReadAt > 0) {
+      setUnreadDividerSnapshot((prev) =>
+        prev.convKey === activeReadConvKey && prev.lastReadAt === null
+          ? { ...prev, lastReadAt: storedEntry.lastReadAt }
+          : prev
+      );
+    }
+  }, [activeReadConvKey, activeReadScope, activeReadTargetId, readStates, unreadDividerSnapshot.convKey, unreadDividerSnapshot.lastReadAt]);
+
+  const activeConversationMessages = navMode === 'dms' ? dmMessages : messages;
+  const firstUnreadDividerMsgId =
+    !unreadDividerSnapshot.dismissed &&
+    unreadDividerSnapshot.convKey === activeReadConvKey
+      ? findFirstUnreadMessageId(
+          activeConversationMessages,
+          unreadDividerSnapshot.lastReadAt,
+          user.id
+        )
+      : null;
+
+  // Automatically advance persistent read state after viewing messages (keeps visual divider until dismissed or channel switch)
+  useEffect(() => {
+    if (!activeReadTargetId || activeConversationMessages.length === 0) return;
+    const latest = activeConversationMessages[activeConversationMessages.length - 1];
+    if (!latest) return;
+    const currentStored =
+      activeReadScope === 'dm'
+        ? readStatesRef.current.dms[activeReadTargetId]
+        : readStatesRef.current.channels[activeReadTargetId];
+    if (currentStored && currentStored.lastReadAt >= latest.createdAt) return;
+
+    const timer = window.setTimeout(() => {
+      void onMarkRead(activeReadScope, activeReadTargetId, latest.id, latest.createdAt);
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [activeReadScope, activeReadTargetId, activeConversationMessages, onMarkRead]);
+
+  function handleDismissUnreadDivider() {
+    setUnreadDividerSnapshot((prev) => ({ ...prev, dismissed: true }));
+    if (activeReadTargetId && activeConversationMessages.length > 0) {
+      const latest = activeConversationMessages[activeConversationMessages.length - 1];
+      void onMarkRead(activeReadScope, activeReadTargetId, latest.id, latest.createdAt);
+    }
+  }
 
   // Floating screen-share mini-player & independent stream volume
   const [streamVolume, setStreamVolume] = useState<number>(() => {
@@ -1283,6 +1401,8 @@ export function ChatWorkspace({
         if (res.message) {
           setDecryptedDmMap((prev) => ({ ...prev, [res.message!.id]: plaintext }));
           onDmMessageCreated(activeDmThread.id, res.message);
+          setUnreadDividerSnapshot((prev) => ({ ...prev, dismissed: true }));
+          void onMarkRead('dm', activeDmThread.id, res.message.id, res.message.createdAt);
         }
         const hadAttachments = stagedAttachments.length > 0;
         stagedOriginalsRef.current.clear();
@@ -1316,6 +1436,8 @@ export function ChatWorkspace({
         if (res.message) {
           setDecryptedMap((prev) => ({ ...prev, [res.message!.id]: plaintext }));
           onMessageCreated(activeChannel.id, res.message);
+          setUnreadDividerSnapshot((prev) => ({ ...prev, dismissed: true }));
+          void onMarkRead('channel', activeChannel.id, res.message.id, res.message.createdAt);
         }
         const hadAttachments = stagedAttachments.length > 0;
         stagedOriginalsRef.current.clear();
@@ -1987,6 +2109,27 @@ export function ChatWorkspace({
       });
     }
     items.push({
+      id: 'forward-file',
+      label: 'Forward File',
+      icon: <Forward className="w-3.5 h-3.5" />,
+      onSelect: () => {
+        const scope: 'channel' | 'dm' = navMode === 'dms' ? 'dm' : 'channel';
+        const targetId = scope === 'dm' ? activeDmThreadId || '' : activeChannelId || '';
+        const sourceLabel =
+          scope === 'dm'
+            ? `DM with ${activeDmThread?.otherUser.displayName || 'Direct Message'}`
+            : `#${activeChannel?.name || 'channel'}${activeServer ? ` · ${activeServer.name}` : ''}`;
+        if (!targetId) return;
+        setForwardSource({
+          plaintext: '',
+          sourceLabel,
+          attachments: [att],
+          currentTargetScope: scope,
+          currentTargetId: targetId,
+        });
+      },
+    });
+    items.push({
       id: 'download-file',
       label: 'Save File',
       icon: <Download className="w-3.5 h-3.5" />,
@@ -2084,6 +2227,40 @@ export function ChatWorkspace({
         flashNotice(`Copied "${srv.name}"`);
       },
     });
+    const srvIdx = servers.findIndex((s) => s.id === srv.id);
+    if (servers.length > 1 && srvIdx !== -1) {
+      items.push({ type: 'divider', id: 'div-order' });
+      if (srvIdx > 0) {
+        items.push({
+          id: 'move-server-up',
+          label: 'Move Up in Rail',
+          icon: <ArrowUp className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            const nextOrder = moveServerIdByStep(
+              servers.map((s) => s.id),
+              srv.id,
+              -1
+            );
+            void onReorderServers(nextOrder);
+          },
+        });
+      }
+      if (srvIdx < servers.length - 1) {
+        items.push({
+          id: 'move-server-down',
+          label: 'Move Down in Rail',
+          icon: <ArrowDown className="w-3.5 h-3.5" />,
+          onSelect: () => {
+            const nextOrder = moveServerIdByStep(
+              servers.map((s) => s.id),
+              srv.id,
+              1
+            );
+            void onReorderServers(nextOrder);
+          },
+        });
+      }
+    }
     if (isOwnerOrAdmin) {
       items.push({ type: 'divider', id: 'div-danger' });
       items.push({
@@ -2607,9 +2784,14 @@ export function ChatWorkspace({
 
           <div className="w-7 h-px bg-[var(--rn-border)] my-0.5" />
 
-          <div className="flex flex-col items-center gap-2 flex-1 overflow-y-auto w-full px-2">
+          <div
+            data-testid="server-rail-list"
+            className="flex flex-col items-center gap-2 flex-1 overflow-y-auto w-full px-2"
+          >
             {servers.map((srv) => {
               const isActive = navMode === 'servers' && srv.id === activeServerId;
+              const isDragging = draggedServerId === srv.id;
+              const isDragTarget = dragOverServerId === srv.id && draggedServerId && draggedServerId !== srv.id;
               const srvMentions = srv.channels.reduce(
                 (acc, c) => acc + (mentionsByChannel[c.id] || 0),
                 0
@@ -2619,45 +2801,90 @@ export function ChatWorkspace({
                 0
               );
               return (
-                <button
+                <div
                   key={srv.id}
-                  type="button"
-                  onClick={() => {
-                    onSelectNavMode('servers');
-                    onSelectServer(srv.id);
-                    setMobileNavOpen(false);
+                  data-testid={`server-rail-item-${srv.id}`}
+                  draggable={servers.length > 1}
+                  onDragStart={(e) => {
+                    setDraggedServerId(srv.id);
+                    e.dataTransfer.effectAllowed = 'move';
+                    e.dataTransfer.setData('text/plain', srv.id);
                   }}
-                  onContextMenu={(e) => openServerContextMenu(e, srv)}
-                  title={srv.name}
-                  aria-label={`Select server ${srv.name}`}
-                  aria-current={isActive ? 'page' : undefined}
-                  className={`relative w-11 h-11 rn-radius-lg flex items-center justify-center text-xs font-semibold tracking-wide transition-colors ${
-                    isActive
-                      ? 'ring-2 ring-[var(--rn-accent)] bg-[var(--rn-accent)] text-white'
-                      : 'bg-[var(--rn-bg-surface)] text-[var(--rn-text-secondary)] hover:bg-[var(--rn-bg-elevated)]'
+                  onDragOver={(e) => {
+                    if (!draggedServerId || draggedServerId === srv.id) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dragOverServerId !== srv.id) setDragOverServerId(srv.id);
+                  }}
+                  onDragLeave={() => {
+                    if (dragOverServerId === srv.id) setDragOverServerId(null);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const fromId = draggedServerId || e.dataTransfer.getData('text/plain');
+                    setDraggedServerId(null);
+                    setDragOverServerId(null);
+                    if (!fromId || fromId === srv.id) return;
+                    const nextOrder = reorderServerIds(
+                      servers.map((s) => s.id),
+                      fromId,
+                      srv.id
+                    );
+                    void onReorderServers(nextOrder);
+                  }}
+                  onDragEnd={() => {
+                    setDraggedServerId(null);
+                    setDragOverServerId(null);
+                  }}
+                  className={`relative flex items-center justify-center transition-all ${
+                    isDragging ? 'opacity-45 scale-95' : ''
                   }`}
                 >
-                  <span className="w-11 h-11 rn-radius-lg overflow-hidden flex items-center justify-center">
-                    {srv.iconId ? (
-                      <CustomIconImg
-                        iconId={srv.iconId}
-                        token={token}
-                        alt={srv.name}
-                        fallbackText={srv.iconText}
-                        className="w-11 h-11 rn-radius-lg text-xs"
-                      />
-                    ) : (
-                      srv.iconText
-                    )}
-                  </span>
-                  {srvMentions > 0 ? (
-                    <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#EF4444] text-white text-[10px] font-bold font-mono flex items-center justify-center ring-2 ring-[var(--rn-bg-rail)]">
-                      {srvMentions > 99 ? '99+' : srvMentions}
+                  {isDragTarget && (
+                    <span
+                      aria-hidden="true"
+                      className="absolute -top-1.5 left-0 right-0 h-0.5 rounded-full bg-[var(--rn-accent)]"
+                    />
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onSelectNavMode('servers');
+                      onSelectServer(srv.id);
+                      setMobileNavOpen(false);
+                    }}
+                    onContextMenu={(e) => openServerContextMenu(e, srv)}
+                    title={servers.length > 1 ? `${srv.name} (drag to reorder)` : srv.name}
+                    aria-label={`Select server ${srv.name}`}
+                    aria-current={isActive ? 'page' : undefined}
+                    className={`relative w-11 h-11 rn-radius-lg flex items-center justify-center text-xs font-semibold tracking-wide transition-colors ${
+                      isActive
+                        ? 'ring-2 ring-[var(--rn-accent)] bg-[var(--rn-accent)] text-white'
+                        : 'bg-[var(--rn-bg-surface)] text-[var(--rn-text-secondary)] hover:bg-[var(--rn-bg-elevated)]'
+                    }`}
+                  >
+                    <span className="w-11 h-11 rn-radius-lg overflow-hidden flex items-center justify-center">
+                      {srv.iconId ? (
+                        <CustomIconImg
+                          iconId={srv.iconId}
+                          token={token}
+                          alt={srv.name}
+                          fallbackText={srv.iconText}
+                          className="w-11 h-11 rn-radius-lg text-xs"
+                        />
+                      ) : (
+                        srv.iconText
+                      )}
                     </span>
-                  ) : srvUnread > 0 ? (
-                    <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[var(--rn-accent)] ring-2 ring-[var(--rn-bg-rail)]" />
-                  ) : null}
-                </button>
+                    {srvMentions > 0 ? (
+                      <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-[#EF4444] text-white text-[10px] font-bold font-mono flex items-center justify-center ring-2 ring-[var(--rn-bg-rail)]">
+                        {srvMentions > 99 ? '99+' : srvMentions}
+                      </span>
+                    ) : srvUnread > 0 ? (
+                      <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[var(--rn-accent)] ring-2 ring-[var(--rn-bg-rail)]" />
+                    ) : null}
+                  </button>
+                </div>
               );
             })}
 
@@ -3460,21 +3687,45 @@ export function ChatWorkspace({
               <div
                 role="dialog"
                 aria-label="Set presence and custom status"
-                className="absolute bottom-full left-2 right-2 mb-2 p-3 rounded-xl bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] shadow-xl z-50 space-y-3"
+                className="absolute bottom-full left-2 right-2 mb-2 rounded-xl bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] shadow-xl z-50 overflow-hidden"
               >
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-[var(--rn-text-primary)]">
-                    Status &amp; Presence
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setShowPresenceMenu(false)}
-                    aria-label="Close presence menu"
-                    className="p-1 rounded text-[var(--rn-text-muted)] hover:text-[var(--rn-text-primary)]"
-                  >
-                    <X className="w-3.5 h-3.5" />
-                  </button>
+                <div
+                  className="h-14 relative overflow-hidden"
+                  style={{
+                    background: buildBannerGradient(user.bannerColor, user.avatarColor),
+                  }}
+                >
+                  {selfBannerUrl && (
+                    <img
+                      src={selfBannerUrl}
+                      alt={`${user.displayName} banner`}
+                      referrerPolicy="no-referrer"
+                      className="w-full h-full object-cover"
+                    />
+                  )}
+                  <div className="absolute inset-0 bg-gradient-to-b from-black/10 to-black/50" />
+                  <div className="absolute inset-x-3 bottom-2 flex items-center justify-between gap-2">
+                    <span
+                      style={
+                        getProfileFontFamily(user.profileFont)
+                          ? { fontFamily: getProfileFontFamily(user.profileFont) }
+                          : undefined
+                      }
+                      className="text-xs font-semibold text-white drop-shadow truncate"
+                    >
+                      {user.displayName}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setShowPresenceMenu(false)}
+                      aria-label="Close presence menu"
+                      className="p-1 rounded bg-black/40 text-white hover:bg-black/60"
+                    >
+                      <X className="w-3 h-3" />
+                    </button>
+                  </div>
                 </div>
+                <div className="p-3 space-y-3">
 
                 <div className="grid grid-cols-2 gap-1.5">
                   {(['online', 'idle', 'dnd', 'invisible'] as const).map((st) => {
@@ -3612,6 +3863,7 @@ export function ChatWorkspace({
                     )}
                     <span>Get Desktop &amp; Android Apps</span>
                   </button>
+                </div>
                 </div>
               </div>
             )}
@@ -4402,10 +4654,47 @@ export function ChatWorkspace({
                     const repliedPreview = repliedMsg
                       ? getMessagePreviewText(repliedPlain, repliedMsg.attachments.length)
                       : '';
+                    const parsedFwd = parseForwardedPayload(visibleText);
+                    const authorFontFamily = getProfileFontFamily(msg.authorProfileFont);
+                    const showUnreadDividerHere = msg.id === firstUnreadDividerMsgId;
+                    const partnerReadInfo = activeDmThread
+                      ? readStates.dmPartnerReads[activeDmThread.id]
+                      : undefined;
+                    const dmReadStatus = activeDmThread
+                      ? getDmMessageReadStatus({
+                          isOwnMessage: msg.authorId === user.id,
+                          messageCreatedAt: msg.createdAt,
+                          selfReadReceiptsEnabled: user.dmReadReceipts !== false,
+                          otherReadReceiptsEnabled:
+                            (partnerReadInfo?.enabled ?? activeDmThread.otherUser.dmReadReceipts) !== false,
+                          otherLastReadAt: partnerReadInfo?.lastReadAt ?? null,
+                        })
+                      : null;
 
                     return (
+                      <React.Fragment key={msg.id}>
+                        {showUnreadDividerHere && (
+                          <div
+                            data-testid="unread-messages-divider"
+                            role="separator"
+                            aria-label="New unread messages"
+                            className="flex items-center gap-3 my-3 select-none"
+                          >
+                            <div className="flex-1 h-px bg-[#EF4444]/70" />
+                            <span className="text-[10px] font-bold uppercase tracking-wider text-[#EF4444]">
+                              New Messages
+                            </span>
+                            <button
+                              type="button"
+                              onClick={handleDismissUnreadDivider}
+                              className="text-[10px] font-medium text-[var(--rn-text-muted)] hover:text-[var(--rn-text-primary)] underline-offset-2 hover:underline"
+                            >
+                              Mark as read
+                            </button>
+                            <div className="flex-1 h-px bg-[#EF4444]/70" />
+                          </div>
+                        )}
                       <article
-                        key={msg.id}
                         id={`msg-${msg.id}`}
                         onContextMenu={(e) => {
                           if (isEditing || shouldIgnoreContextMenuTarget(e.target as HTMLElement | null)) {
@@ -4420,6 +4709,7 @@ export function ChatWorkspace({
                             messageId: msg.id,
                             authorDisplayName: msg.authorDisplayName,
                             plaintext: visibleText,
+                            attachments: msg.attachments,
                             createdAt: msg.createdAt,
                             editedAt: msg.editedAt ?? null,
                             isPinned: false,
@@ -4499,6 +4789,7 @@ export function ChatWorkspace({
                                     displayName: msg.authorDisplayName,
                                   })
                                 }
+                                style={authorFontFamily ? { fontFamily: authorFontFamily } : undefined}
                                 className="font-semibold text-[var(--rn-text-primary)] text-sm hover:underline text-left"
                               >
                                 {msg.authorDisplayName}
@@ -4507,6 +4798,25 @@ export function ChatWorkspace({
                               <time className="text-[var(--rn-text-muted)] font-mono tabular-nums">
                                 {timeStr}
                               </time>
+                              {dmReadStatus && (
+                                <span
+                                  data-testid={`dm-read-receipt-${msg.id}`}
+                                  data-read-status={dmReadStatus}
+                                  title={dmReadStatus === 'read' ? 'Read' : 'Sent'}
+                                  aria-label={dmReadStatus === 'read' ? 'Read' : 'Sent'}
+                                  className={`inline-flex items-center ${
+                                    dmReadStatus === 'read'
+                                      ? 'text-[var(--rn-accent)]'
+                                      : 'text-[var(--rn-text-muted)]'
+                                  }`}
+                                >
+                                  {dmReadStatus === 'read' ? (
+                                    <CheckCheck className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <Check className="w-3.5 h-3.5" />
+                                  )}
+                                </span>
+                              )}
                               {msg.editedAt && (
                                 <button
                                   type="button"
@@ -4559,6 +4869,25 @@ export function ChatWorkspace({
                               >
                                 <Reply className="w-3.5 h-3.5" />
                               </button>
+                              {activeDmThread && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setForwardSource({
+                                      plaintext: visibleText,
+                                      sourceLabel: `DM with ${activeDmThread.otherUser.displayName}`,
+                                      attachments: msg.attachments,
+                                      currentTargetScope: 'dm',
+                                      currentTargetId: activeDmThread.id,
+                                    })
+                                  }
+                                  aria-label="Forward private message"
+                                  title="Forward message"
+                                  className="p-1.5 rounded-md text-[var(--rn-text-muted)] hover:text-[var(--rn-text-primary)] hover:bg-[var(--rn-hover)]"
+                                >
+                                  <Forward className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                               {msg.editedAt && activeDmThread && (
                                 <button
                                   type="button"
@@ -4674,6 +5003,33 @@ export function ChatWorkspace({
                                 </button>
                               </div>
                             </div>
+                          ) : parsedFwd.isForwarded ? (
+                            <div className="mt-1 space-y-1.5" data-testid={`forwarded-message-${msg.id}`}>
+                              {parsedFwd.note && (
+                                <MessageMarkdown
+                                  text={parsedFwd.note}
+                                  currentUsername={user.username}
+                                  searchQuery={trimmedSearch}
+                                />
+                              )}
+                              <div className="rounded-lg border border-[var(--rn-border)] border-l-2 border-l-[var(--rn-accent)] bg-[var(--rn-bg-surface)]/75 px-3 py-2">
+                                <p className="text-[11px] font-medium text-[var(--rn-text-muted)] flex items-center gap-1.5 mb-1">
+                                  <Forward className="w-3 h-3 text-[var(--rn-accent)] shrink-0" />
+                                  <span>
+                                    {parsedFwd.sourceLabel
+                                      ? `Forwarded from ${parsedFwd.sourceLabel}`
+                                      : 'Forwarded'}
+                                  </span>
+                                </p>
+                                {parsedFwd.body.trim().length > 0 && (
+                                  <MessageMarkdown
+                                    text={parsedFwd.body}
+                                    currentUsername={user.username}
+                                    searchQuery={trimmedSearch}
+                                  />
+                                )}
+                              </div>
+                            </div>
                           ) : visibleText.length > 0 ? (
                             <div className="mt-1">
                               <MessageMarkdown
@@ -4733,6 +5089,7 @@ export function ChatWorkspace({
                           )}
                         </div>
                       </article>
+                      </React.Fragment>
                     );
                   })
                 )
@@ -4789,10 +5146,34 @@ export function ChatWorkspace({
                   const repliedPreview = repliedMsg
                     ? getMessagePreviewText(repliedPlain, repliedMsg.attachments.length)
                     : '';
+                  const parsedFwd = parseForwardedPayload(visibleText);
+                  const authorFontFamily = getProfileFontFamily(msg.authorProfileFont);
+                  const showUnreadDividerHere = msg.id === firstUnreadDividerMsgId;
 
                   return (
+                    <React.Fragment key={msg.id}>
+                      {showUnreadDividerHere && (
+                        <div
+                          data-testid="unread-messages-divider"
+                          role="separator"
+                          aria-label="New unread messages"
+                          className="flex items-center gap-3 my-3 select-none"
+                        >
+                          <div className="flex-1 h-px bg-[#EF4444]/70" />
+                          <span className="text-[10px] font-bold uppercase tracking-wider text-[#EF4444]">
+                            New Messages
+                          </span>
+                          <button
+                            type="button"
+                            onClick={handleDismissUnreadDivider}
+                            className="text-[10px] font-medium text-[var(--rn-text-muted)] hover:text-[var(--rn-text-primary)] underline-offset-2 hover:underline"
+                          >
+                            Mark as read
+                          </button>
+                          <div className="flex-1 h-px bg-[#EF4444]/70" />
+                        </div>
+                      )}
                     <article
-                      key={msg.id}
                       id={`msg-${msg.id}`}
                       data-mentioned={mentionsCurrentUser ? 'true' : undefined}
                       onContextMenu={(e) => {
@@ -4808,6 +5189,7 @@ export function ChatWorkspace({
                           messageId: msg.id,
                           authorDisplayName: msg.authorDisplayName,
                           plaintext: visibleText,
+                          attachments: msg.attachments,
                           createdAt: msg.createdAt,
                           editedAt: msg.editedAt ?? null,
                           isPinned: msg.pinned,
@@ -4900,6 +5282,7 @@ export function ChatWorkspace({
                                     (msg.authorGlobalRole === 'admin' ? 'Admin' : null),
                                 })
                               }
+                              style={authorFontFamily ? { fontFamily: authorFontFamily } : undefined}
                               className="font-semibold text-[var(--rn-text-primary)] text-sm hover:underline text-left"
                             >
                               {msg.authorDisplayName}
@@ -4992,6 +5375,25 @@ export function ChatWorkspace({
                                 className="p-1.5 rounded-md text-[var(--rn-text-muted)] hover:text-[var(--rn-text-primary)] hover:bg-[var(--rn-hover)]"
                               >
                                 <Reply className="w-3.5 h-3.5" />
+                              </button>
+                            )}
+                            {plaintext !== 'Decrypting...' && activeChannel && activeServer && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setForwardSource({
+                                    plaintext: visibleText,
+                                    sourceLabel: `#${activeChannel.name} · ${activeServer.name}`,
+                                    attachments: msg.attachments,
+                                    currentTargetScope: 'channel',
+                                    currentTargetId: activeChannel.id,
+                                  })
+                                }
+                                aria-label={`Forward message from ${msg.authorDisplayName}`}
+                                title="Forward message"
+                                className="p-1.5 rounded-md text-[var(--rn-text-muted)] hover:text-[var(--rn-text-primary)] hover:bg-[var(--rn-hover)]"
+                              >
+                                <Forward className="w-3.5 h-3.5" />
                               </button>
                             )}
                             {msg.editedAt && activeChannel && (
@@ -5131,6 +5533,37 @@ export function ChatWorkspace({
                               </button>
                             </div>
                           </div>
+                        ) : parsedFwd.isForwarded ? (
+                          <div className="mt-1 space-y-1.5" data-testid={`forwarded-message-${msg.id}`}>
+                            {parsedFwd.note && (
+                              <MessageMarkdown
+                                text={parsedFwd.note}
+                                currentUsername={user.username}
+                                currentRoleNames={currentRoleNames}
+                                roles={activeServer?.roles || []}
+                                searchQuery={trimmedSearch}
+                              />
+                            )}
+                            <div className="rounded-lg border border-[var(--rn-border)] border-l-2 border-l-[var(--rn-accent)] bg-[var(--rn-bg-surface)]/75 px-3 py-2">
+                              <p className="text-[11px] font-medium text-[var(--rn-text-muted)] flex items-center gap-1.5 mb-1">
+                                <Forward className="w-3 h-3 text-[var(--rn-accent)] shrink-0" />
+                                <span>
+                                  {parsedFwd.sourceLabel
+                                    ? `Forwarded from ${parsedFwd.sourceLabel}`
+                                    : 'Forwarded'}
+                                </span>
+                              </p>
+                              {parsedFwd.body.trim().length > 0 && (
+                                <MessageMarkdown
+                                  text={parsedFwd.body}
+                                  currentUsername={user.username}
+                                  currentRoleNames={currentRoleNames}
+                                  roles={activeServer?.roles || []}
+                                  searchQuery={trimmedSearch}
+                                />
+                              )}
+                            </div>
+                          </div>
                         ) : visibleText.length > 0 ? (
                           <div className="mt-1">
                             <MessageMarkdown
@@ -5195,6 +5628,7 @@ export function ChatWorkspace({
                         )}
                       </div>
                     </article>
+                    </React.Fragment>
                   );
                 })
               )}
@@ -5731,7 +6165,16 @@ export function ChatWorkspace({
                             </div>
                             <div className="min-w-0">
                               <p className="text-xs font-medium text-[var(--rn-text-primary)] flex items-center gap-1.5 min-w-0">
-                                <span className="truncate">{m.displayName}</span>
+                                <span
+                                  className="truncate"
+                                  style={
+                                    getProfileFontFamily(m.profileFont)
+                                      ? { fontFamily: getProfileFontFamily(m.profileFont) }
+                                      : undefined
+                                  }
+                                >
+                                  {m.displayName}
+                                </span>
                                 {m.isBot && <BotTag />}
                               </p>
                               <p
@@ -5862,7 +6305,16 @@ export function ChatWorkspace({
                               />
                               <div className="min-w-0">
                                 <p className="text-xs font-medium text-[var(--rn-text-secondary)] flex items-center gap-1.5 min-w-0">
-                                  <span className="truncate">{m.displayName}</span>
+                                  <span
+                                    className="truncate"
+                                    style={
+                                      getProfileFontFamily(m.profileFont)
+                                        ? { fontFamily: getProfileFontFamily(m.profileFont) }
+                                        : undefined
+                                    }
+                                  >
+                                    {m.displayName}
+                                  </span>
                                   {m.isBot && <BotTag />}
                                 </p>
                                 <p
@@ -6315,6 +6767,7 @@ export function ChatWorkspace({
           canEdit={messageContextMenu.canEdit}
           hasEditHistory={Boolean(messageContextMenu.editedAt)}
           canPin={messageContextMenu.canPin}
+          canForward={messageContextMenu.plaintext !== 'Decrypting...'}
           canCopy={Boolean(messageContextMenu.plaintext && messageContextMenu.plaintext !== 'Decrypting...')}
           canDelete={messageContextMenu.canDelete}
           onClose={() => setMessageContextMenu(null)}
@@ -6335,6 +6788,23 @@ export function ChatWorkspace({
               preview: messageContextMenu.plaintext.slice(0, 80),
             });
             composerInputRef.current?.focus();
+          }}
+          onForward={() => {
+            const sourceLabel =
+              messageContextMenu.scope === 'dm'
+                ? `DM with ${activeDmThread?.otherUser.displayName || 'member'}`
+                : `#${activeChannel?.name || 'channel'}${activeServer ? ` · ${activeServer.name}` : ''}`;
+            const currentTargetId =
+              messageContextMenu.scope === 'dm'
+                ? activeDmThread?.id || ''
+                : activeChannel?.id || '';
+            setForwardSource({
+              plaintext: messageContextMenu.plaintext,
+              sourceLabel,
+              attachments: messageContextMenu.attachments || [],
+              currentTargetScope: messageContextMenu.scope,
+              currentTargetId,
+            });
           }}
           onEdit={() => {
             setEditingMsgId(messageContextMenu.messageId);
@@ -6374,6 +6844,20 @@ export function ChatWorkspace({
               messageContextMenu.messageId,
               messageContextMenu.scope === 'dm'
             );
+          }}
+        />
+      )}
+      {forwardSource && (
+        <ForwardMessageModal
+          source={forwardSource}
+          servers={servers}
+          dmThreads={dmThreads}
+          roomKeys={roomKeys}
+          dmKeys={dmKeys}
+          token={token}
+          onClose={() => setForwardSource(null)}
+          onForwarded={(dest) => {
+            flashNotice(`Forwarded to ${dest.label}`);
           }}
         />
       )}

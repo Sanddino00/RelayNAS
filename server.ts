@@ -29,6 +29,11 @@ import {
   sanitizeServerThemeConfig,
 } from './src/shared/appearance';
 import {
+  normalizeOptionalHexColor,
+  normalizeProfileFont,
+} from './src/shared/profileCustomization';
+import { sanitizeServerOrderIds } from './src/shared/chatFeatures';
+import {
   initDatabaseContext,
   saveNasConfig,
   rebindDatabasePath,
@@ -83,6 +88,9 @@ import {
   removeDmAllowedPair,
   reorderServerRoles,
   revokeOtherSessionsOnPasswordChange,
+  upsertReadState,
+  getReadStateSnapshotForUser,
+  mapAttachmentRow,
   setMemberRoles,
 } from './src/server/db';
 import {
@@ -1081,7 +1089,7 @@ app.get('/api/auth/me', requireAuth, (req: AuthedRequest, res) => {
   });
 });
 
-// Self-service account management (with optional email & custom profile icon)
+// Self-service account management (with optional email, avatar, banner, custom font & DM read receipts)
 app.patch('/api/account/profile', requireAuth, (req: AuthedRequest, res) => {
   const {
     displayName,
@@ -1089,25 +1097,30 @@ app.patch('/api/account/profile', requireAuth, (req: AuthedRequest, res) => {
     bio,
     avatarColor,
     iconId,
+    bannerId,
+    bannerColor,
+    profileFont,
+    dmReadReceipts,
     presenceStatus,
     customStatus,
     publicKeyJwk,
     encryptedPrivateKey,
     keyFingerprint,
-  } = req.body as Record<string, string | null | undefined>;
+  } = req.body as Record<string, unknown>;
 
-  const cleanDisplay = (displayName ?? req.user!.displayName).trim().slice(0, 48);
-  const cleanBio = (bio ?? req.user!.bio).trim().slice(0, 180);
-  const cleanColor = /^#[0-9a-fA-F]{6}$/.test(avatarColor || '')
-    ? avatarColor!
-    : req.user!.avatarColor;
+  const cleanDisplay = (typeof displayName === 'string' ? displayName : req.user!.displayName).trim().slice(0, 48);
+  const cleanBio = (typeof bio === 'string' ? bio : req.user!.bio).trim().slice(0, 180);
+  const cleanColor =
+    typeof avatarColor === 'string' && /^#[0-9a-fA-F]{6}$/.test(avatarColor)
+      ? avatarColor
+      : req.user!.avatarColor;
   const nextPresence =
     presenceStatus !== undefined
       ? normalizePresenceStatus(presenceStatus)
       : req.user!.presenceStatus;
   const nextCustomStatus =
     customStatus !== undefined
-      ? normalizeCustomStatus(customStatus)
+      ? normalizeCustomStatus(typeof customStatus === 'string' ? customStatus : '')
       : req.user!.customStatus;
 
   if (cleanDisplay.length < 2) {
@@ -1117,7 +1130,7 @@ app.patch('/api/account/profile', requireAuth, (req: AuthedRequest, res) => {
 
   let nextEmail = req.user!.email;
   if (email !== undefined) {
-    const emailCheck = normalizeOptionalEmail(email);
+    const emailCheck = normalizeOptionalEmail(typeof email === 'string' || email === null ? email : undefined);
     if (!emailCheck.valid) {
       res.status(400).json({ error: emailCheck.reason });
       return;
@@ -1127,7 +1140,7 @@ app.patch('/api/account/profile', requireAuth, (req: AuthedRequest, res) => {
 
   let nextIconId = req.user!.iconId;
   if (iconId !== undefined) {
-    const iconCheck = validateOptionalIconId(iconId);
+    const iconCheck = validateOptionalIconId(typeof iconId === 'string' || iconId === null ? iconId : undefined);
     if (!iconCheck.valid) {
       res.status(400).json({ error: 'Invalid profile icon ID.' });
       return;
@@ -1135,11 +1148,48 @@ app.patch('/api/account/profile', requireAuth, (req: AuthedRequest, res) => {
     nextIconId = iconCheck.value;
   }
 
+  let nextBannerId = req.user!.bannerId ?? null;
+  if (bannerId !== undefined) {
+    const bannerCheck = validateOptionalIconId(
+      typeof bannerId === 'string' || bannerId === null ? bannerId : undefined
+    );
+    if (!bannerCheck.valid) {
+      res.status(400).json({ error: 'Invalid profile banner ID.' });
+      return;
+    }
+    nextBannerId = bannerCheck.value;
+  }
+
+  let nextBannerColor = req.user!.bannerColor ?? null;
+  if (bannerColor !== undefined) {
+    if (bannerColor === null || bannerColor === '') {
+      nextBannerColor = null;
+    } else {
+      const normalizedHex = normalizeOptionalHexColor(bannerColor);
+      if (!normalizedHex) {
+        res.status(400).json({ error: 'Invalid banner color. Use a 6-digit hex color.' });
+        return;
+      }
+      nextBannerColor = normalizedHex;
+    }
+  }
+
+  const nextProfileFont =
+    profileFont !== undefined
+      ? normalizeProfileFont(profileFont)
+      : normalizeProfileFont(req.user!.profileFont);
+
+  const nextDmReadReceipts =
+    typeof dmReadReceipts === 'boolean'
+      ? dmReadReceipts
+      : req.user!.dmReadReceipts !== false;
+
   try {
     ctx.db
       .prepare(
         `UPDATE users
          SET display_name = ?, email = ?, bio = ?, avatar_color = ?, icon_id = ?,
+             banner_id = ?, banner_color = ?, profile_font = ?, dm_read_receipts = ?,
              presence_status = ?, custom_status = ?,
              public_key_jwk = COALESCE(?, public_key_jwk),
              encrypted_private_key = COALESCE(?, encrypted_private_key),
@@ -1152,11 +1202,15 @@ app.patch('/api/account/profile', requireAuth, (req: AuthedRequest, res) => {
         cleanBio,
         cleanColor,
         nextIconId,
+        nextBannerId,
+        nextBannerColor,
+        nextProfileFont,
+        nextDmReadReceipts ? 1 : 0,
         nextPresence,
         nextCustomStatus,
-        publicKeyJwk || null,
-        encryptedPrivateKey || null,
-        keyFingerprint || null,
+        typeof publicKeyJwk === 'string' && publicKeyJwk ? publicKeyJwk : null,
+        typeof encryptedPrivateKey === 'string' && encryptedPrivateKey ? encryptedPrivateKey : null,
+        typeof keyFingerprint === 'string' && keyFingerprint ? keyFingerprint : null,
         req.user!.id
       );
 
@@ -1171,6 +1225,94 @@ app.patch('/api/account/profile', requireAuth, (req: AuthedRequest, res) => {
     const msg = err instanceof Error ? err.message : 'Unable to update profile.';
     res.status(400).json({ error: msg.includes('UNIQUE') ? 'That email address is already in use.' : msg });
   }
+});
+
+// Persist user's custom left server rail order
+app.put('/api/users/me/server-order', requireAuth, (req: AuthedRequest, res) => {
+  const { serverOrder } = req.body as { serverOrder?: unknown };
+  if (!Array.isArray(serverOrder)) {
+    res.status(400).json({ error: 'serverOrder must be an array of server IDs.' });
+    return;
+  }
+  const cleanOrder = sanitizeServerOrderIds(serverOrder);
+  ctx.db
+    .prepare('UPDATE users SET server_order_json = ? WHERE id = ?')
+    .run(JSON.stringify(cleanOrder), req.user!.id);
+  res.json({ serverOrder: cleanOrder });
+});
+
+// Per-user channel & DM read states ("New Messages" divider + optional DM read checkmarks)
+app.get('/api/read-states', requireAuth, (req: AuthedRequest, res) => {
+  const snapshot = getReadStateSnapshotForUser(ctx.db, req.user!.id);
+  res.json(snapshot);
+});
+
+app.post('/api/read-states', requireAuth, (req: AuthedRequest, res) => {
+  const { scope, targetId, lastReadMessageId, lastReadAt } = req.body as {
+    scope?: unknown;
+    targetId?: unknown;
+    lastReadMessageId?: unknown;
+    lastReadAt?: unknown;
+  };
+  if (scope !== 'channel' && scope !== 'dm') {
+    res.status(400).json({ error: 'scope must be "channel" or "dm".' });
+    return;
+  }
+  const cleanTargetId = typeof targetId === 'string' ? targetId.trim() : '';
+  if (!cleanTargetId) {
+    res.status(400).json({ error: 'targetId is required.' });
+    return;
+  }
+
+  let dmOtherUserId: string | null = null;
+  if (scope === 'channel') {
+    const access = getChannelAccessForUser(cleanTargetId, req.user!);
+    if (!access.found) {
+      res.status(404).json({ error: 'Channel not found.' });
+      return;
+    }
+    if (!access.canView) {
+      res.status(403).json({ error: 'You do not have access to this channel.' });
+      return;
+    }
+  } else {
+    const thread = getDmThreadForParticipant(cleanTargetId, req.user!.id);
+    if (!thread) {
+      res.status(403).json({ error: 'Not authorized to update read state for this DM.' });
+      return;
+    }
+    dmOtherUserId = thread.user_a_id === req.user!.id ? thread.user_b_id : thread.user_a_id;
+  }
+
+  const cleanMsgId =
+    typeof lastReadMessageId === 'string' && lastReadMessageId.trim()
+      ? lastReadMessageId.trim().slice(0, 64)
+      : null;
+  const parsedAt =
+    typeof lastReadAt === 'number' && Number.isFinite(lastReadAt) && lastReadAt > 0
+      ? Math.floor(lastReadAt)
+      : Date.now();
+
+  const saved = upsertReadState(ctx.db, req.user!.id, scope, cleanTargetId, cleanMsgId, parsedAt);
+
+  if (scope === 'dm' && dmOtherUserId) {
+    const selfEnabled = req.user!.dmReadReceipts !== false;
+    if (selfEnabled) {
+      broadcastEvent(
+        {
+          type: 'dm:read',
+          threadId: cleanTargetId,
+          userId: req.user!.id,
+          lastReadMessageId: saved.lastReadMessageId,
+          lastReadAt: saved.lastReadAt,
+          enabled: true,
+        },
+        new Set([dmOtherUserId])
+      );
+    }
+  }
+
+  res.json({ ok: true, scope, targetId: cleanTargetId, ...saved });
 });
 
 app.post('/api/account/password', requireAuth, (req: AuthedRequest, res) => {
@@ -1289,10 +1431,43 @@ app.post('/api/icons', requireAuth, (req: AuthedRequest, res) => {
     const p = (async () => {
       let originalSize = 0;
       let compressedSize = 0;
+      let headerBuf = Buffer.alloc(0);
+      let headerChecked = false;
+      let invalidSignature = false;
+      const isValidImageHeader = (buf: Buffer): boolean => {
+        if (buf.length < 12) return false;
+        const isPng = buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47;
+        const isJpeg = buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff;
+        const isGif = buf.subarray(0, 6).toString('ascii') === 'GIF87a' || buf.subarray(0, 6).toString('ascii') === 'GIF89a';
+        const isWebp = buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP';
+        const isAvif = buf.subarray(4, 8).toString('ascii') === 'ftyp';
+        return isPng || isJpeg || isGif || isWebp || isAvif;
+      };
       const meterOrig = new Transform({
         transform(chunk: Buffer, _enc, cb) {
           originalSize += chunk.length;
+          if (!headerChecked) {
+            headerBuf = Buffer.concat([headerBuf, chunk]).subarray(0, 16);
+            if (headerBuf.length >= 12) {
+              headerChecked = true;
+              if (!isValidImageHeader(headerBuf)) {
+                invalidSignature = true;
+                uploadError = { status: 400, message: 'Uploaded file is not a valid PNG, JPEG, WebP, GIF, or AVIF image.' };
+                cb(new Error('Invalid image signature'));
+                return;
+              }
+            }
+          }
           cb(null, chunk);
+        },
+        flush(cb) {
+          if (!headerChecked && !isValidImageHeader(headerBuf)) {
+            invalidSignature = true;
+            uploadError = { status: 400, message: 'Uploaded file is not a valid PNG, JPEG, WebP, GIF, or AVIF image.' };
+            cb(new Error('Invalid image signature'));
+            return;
+          }
+          cb();
         },
       });
       const meterComp = new Transform({
@@ -1315,7 +1490,7 @@ app.post('/api/icons', requireAuth, (req: AuthedRequest, res) => {
         return;
       }
 
-      if (exceeded || originalSize === 0) {
+      if (exceeded || invalidSignature || originalSize === 0) {
         try {
           if (fs.existsSync(destPath)) fs.unlinkSync(destPath);
         } catch {
@@ -1944,6 +2119,9 @@ app.get('/api/users/:userId/profile', requireAuth, (req: AuthedRequest, res) => 
     globalRole: mapped.globalRole,
     avatarColor: mapped.avatarColor,
     iconId: mapped.iconId,
+    bannerId: mapped.bannerId ?? null,
+    bannerColor: mapped.bannerColor ?? null,
+    profileFont: mapped.profileFont ?? 'default',
     bio: mapped.bio,
     presenceStatus: mapped.presenceStatus,
     customStatus: resolvedCustomStatus,
@@ -6093,6 +6271,165 @@ app.post('/api/dms/:threadId/attachments', requireAuth, (req: AuthedRequest, res
   }
 
   handleStreamingAttachmentUpload(req, res, { channelId: null, dmThreadId: threadId });
+});
+
+// Forward existing accessible attachments to another channel or DM using ref-counted NAS files
+app.post('/api/attachments/forward', requireAuth, (req: AuthedRequest, res) => {
+  const { attachmentIds, targetScope, targetId } = req.body as {
+    attachmentIds?: unknown;
+    targetScope?: unknown;
+    targetId?: unknown;
+  };
+  if (targetScope !== 'channel' && targetScope !== 'dm') {
+    res.status(400).json({ error: 'targetScope must be "channel" or "dm".' });
+    return;
+  }
+  const cleanTargetId = typeof targetId === 'string' ? targetId.trim() : '';
+  if (!cleanTargetId) {
+    res.status(400).json({ error: 'targetId is required.' });
+    return;
+  }
+  if (!Array.isArray(attachmentIds) || attachmentIds.length === 0 || attachmentIds.length > 10) {
+    res.status(400).json({ error: 'Provide between 1 and 10 attachmentIds to forward.' });
+    return;
+  }
+
+  // Verify destination write + upload permissions
+  let destChannelId: string | null = null;
+  let destDmThreadId: string | null = null;
+  if (targetScope === 'channel') {
+    const access = getChannelAccessForUser(cleanTargetId, req.user!);
+    if (!access.found) {
+      res.status(404).json({ error: 'Destination channel not found.' });
+      return;
+    }
+    if (!access.canView || !access.canSend) {
+      res.status(403).json({ error: 'You do not have permission to send messages in the destination channel.' });
+      return;
+    }
+    const chRow = ctx.db
+      .prepare('SELECT server_id FROM channels WHERE id = ?')
+      .get(cleanTargetId) as { server_id: string } | undefined;
+    if (!chRow) {
+      res.status(404).json({ error: 'Destination channel not found.' });
+      return;
+    }
+    const perm = getMemberPermissionContext(chRow.server_id, req.user!);
+    if (
+      !perm.isMember ||
+      !hasPermission(req.user!.globalRole, perm.isOwner, perm.rolePermissions, 'uploadAttachments')
+    ) {
+      res.status(403).json({ error: 'Missing permission to forward attachments into that channel.' });
+      return;
+    }
+    if (isMemberTimedOut(perm.timedOutUntil)) {
+      res.status(403).json({ error: 'You are currently timed out in the destination server.' });
+      return;
+    }
+    destChannelId = cleanTargetId;
+  } else {
+    const thread = getDmThreadForParticipant(cleanTargetId, req.user!.id);
+    if (!thread) {
+      res.status(403).json({ error: 'Not authorized to forward files into that DM.' });
+      return;
+    }
+    const otherId = thread.user_a_id === req.user!.id ? thread.user_b_id : thread.user_a_id;
+    const otherRow = ctx.db
+      .prepare('SELECT id, global_role FROM users WHERE id = ?')
+      .get(otherId) as { id: string; global_role: GlobalRole } | undefined;
+    if (
+      otherRow &&
+      !isDmAllowedBetweenUsers(ctx, req.user!, { id: otherRow.id, globalRole: otherRow.global_role })
+    ) {
+      res.status(403).json({ error: 'Direct messages with this user are currently restricted.' });
+      return;
+    }
+    destDmThreadId = cleanTargetId;
+  }
+
+  const cleanIds = attachmentIds
+    .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+    .map((id) => id.trim());
+
+  const cloned: AttachmentMeta[] = [];
+  const now = Date.now();
+  const insertStmt = ctx.db.prepare(
+    `INSERT INTO attachments (
+      id, channel_id, dm_thread_id, message_id, uploader_id, original_name, mime_type,
+      original_size, compressed_size, compression_ratio, sha256, stored_filename, created_at
+    ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+
+  for (const srcId of cleanIds) {
+    const att = ctx.db
+      .prepare(
+        `SELECT a.*, c.server_id
+         FROM attachments a
+         LEFT JOIN channels c ON c.id = a.channel_id
+         WHERE a.id = ?`
+      )
+      .get(srcId) as Record<string, unknown> | undefined;
+
+    if (!att) {
+      res.status(404).json({ error: 'One or more source attachments no longer exist.' });
+      return;
+    }
+
+    // Verify caller has read access to the source attachment
+    if (att.channel_id) {
+      const srcAccess = getChannelAccessForUser(String(att.channel_id), req.user!);
+      if (!srcAccess.found || !srcAccess.canView) {
+        res.status(403).json({ error: 'Not authorized to forward one or more selected attachments.' });
+        return;
+      }
+    } else if (att.dm_thread_id) {
+      const srcThread = getDmThreadForParticipant(String(att.dm_thread_id), req.user!.id);
+      if (!srcThread) {
+        res.status(403).json({ error: 'Not authorized to forward one or more selected DM attachments.' });
+        return;
+      }
+    } else if (String(att.uploader_id) !== req.user!.id && req.user!.globalRole !== 'admin') {
+      res.status(403).json({ error: 'Not authorized to forward one or more attachments.' });
+      return;
+    }
+
+    // Ensure the referenced file exists inside the attachments directory
+    const storedFilename = String(att.stored_filename || '');
+    try {
+      const fullPath = resolveSafeChildPath(ctx.config.attachmentsDir, storedFilename);
+      if (!fs.existsSync(fullPath)) {
+        res.status(404).json({ error: 'Source attachment file is missing on NAS.' });
+        return;
+      }
+    } catch {
+      res.status(400).json({ error: 'Invalid source attachment path.' });
+      return;
+    }
+
+    const newId = `att_${crypto.randomUUID().slice(0, 14)}`;
+    insertStmt.run(
+      newId,
+      destChannelId,
+      destDmThreadId,
+      req.user!.id,
+      String(att.original_name),
+      String(att.mime_type),
+      Number(att.original_size),
+      Number(att.compressed_size),
+      Number(att.compression_ratio),
+      String(att.sha256),
+      storedFilename,
+      now
+    );
+
+    const insertedRow = ctx.db.prepare('SELECT * FROM attachments WHERE id = ?').get(newId) as Record<
+      string,
+      unknown
+    >;
+    cloned.push(mapAttachmentRow(insertedRow));
+  }
+
+  res.status(201).json({ attachments: cloned });
 });
 
 app.get('/api/channels/:channelId/media', requireAuth, (req: AuthedRequest, res) => {

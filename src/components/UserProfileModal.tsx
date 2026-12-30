@@ -13,9 +13,13 @@ import {
   Bot,
 } from 'lucide-react';
 import type { PublicUserProfile, UserProfile } from '../shared/types';
+import {
+  buildBannerGradient,
+  getProfileFontFamily,
+} from '../shared/profileCustomization';
 import { apiRequest } from '../client/api';
 import { copyTextToClipboard } from '../client/cryptoClient';
-import { BotTag, CustomIconImg } from './MediaAsset';
+import { BotTag, CustomIconImg, useAuthorizedMediaUrl } from './MediaAsset';
 
 interface UserProfileModalProps {
   userId: string;
@@ -133,6 +137,11 @@ export function UserProfileModal({
   }
 
   const presence = profile ? getPresenceMeta(profile) : null;
+  const bannerUrl = useAuthorizedMediaUrl(
+    profile?.bannerId ? `/api/icons/${profile.bannerId}` : null,
+    token
+  );
+  const customFontFamily = getProfileFontFamily(profile?.profileFont);
 
   return (
     <div
@@ -146,20 +155,31 @@ export function UserProfileModal({
         className="w-full max-w-md rounded-xl bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] overflow-hidden shadow-2xl"
         onClick={(e) => e.stopPropagation()}
       >
-        {/* Accent banner */}
+        {/* Custom Profile Banner (Image or Color Gradient) */}
         <div
-          className="h-20 relative"
+          data-testid="user-profile-banner"
+          className="h-28 relative overflow-hidden"
           style={{
-            backgroundColor: profile?.avatarColor || '#0095D5',
-            backgroundImage:
-              'linear-gradient(135deg, rgba(255,255,255,0.14) 0%, rgba(0,0,0,0.32) 100%)',
+            background: buildBannerGradient(
+              profile?.bannerColor,
+              profile?.avatarColor || '#0095D5'
+            ),
           }}
         >
+          {bannerUrl && (
+            <img
+              src={bannerUrl}
+              alt={`${profile?.displayName || 'User'} profile banner`}
+              referrerPolicy="no-referrer"
+              className="w-full h-full object-cover"
+            />
+          )}
+          <div className="absolute inset-0 bg-gradient-to-b from-black/10 via-transparent to-black/35 pointer-events-none" />
           <button
             type="button"
             onClick={onClose}
             aria-label="Close user profile"
-            className="absolute top-3 right-3 p-1.5 rounded-lg bg-black/40 hover:bg-black/60 text-white"
+            className="absolute top-3 right-3 p-1.5 rounded-lg bg-black/45 hover:bg-black/65 text-white backdrop-blur-xs transition-colors"
           >
             <X className="w-4 h-4" />
           </button>
@@ -254,6 +274,8 @@ export function UserProfileModal({
                 <div className="flex items-center gap-2 flex-wrap">
                   <h2
                     id="user-profile-modal-title"
+                    data-testid="user-profile-display-name"
+                    style={customFontFamily ? { fontFamily: customFontFamily } : undefined}
                     className="text-lg font-semibold text-[var(--rn-text-primary)] leading-tight"
                   >
                     {profile.displayName}

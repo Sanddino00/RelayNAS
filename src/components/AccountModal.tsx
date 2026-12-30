@@ -19,8 +19,18 @@ import {
   Film,
   LayoutList,
   Layers,
+  Type,
+  CheckCheck,
 } from 'lucide-react';
 import type { MessageLayoutMode, PresenceStatus, UserProfile } from '../shared/types';
+import {
+  BANNER_COLOR_PRESETS,
+  PROFILE_FONTS,
+  buildBannerGradient,
+  getProfileFontFamily,
+  normalizeProfileFont,
+  type ProfileFontId,
+} from '../shared/profileCustomization';
 import {
   DEFAULT_APPEARANCE_PREFS,
   LOCAL_WALLPAPER_MAX_BYTES,
@@ -41,7 +51,7 @@ import {
   type ClientColorScheme,
   type ThemeFilterMode,
 } from '../client/theme';
-import { CustomIconImg } from './MediaAsset';
+import { CustomIconImg, useAuthorizedMediaUrl } from './MediaAsset';
 import { AvatarCropModal } from './AvatarCropModal';
 
 interface AccountModalProps {
@@ -99,7 +109,14 @@ export function AccountModal({
   const [customStatus, setCustomStatus] = useState(user.customStatus || '');
   const [avatarColor, setAvatarColor] = useState(user.avatarColor);
   const [iconId, setIconId] = useState<string | null>(user.iconId);
+  const [bannerId, setBannerId] = useState<string | null>(user.bannerId ?? null);
+  const [bannerColor, setBannerColor] = useState<string | null>(user.bannerColor ?? null);
+  const [profileFont, setProfileFont] = useState<ProfileFontId>(() =>
+    normalizeProfileFont(user.profileFont)
+  );
+  const [dmReadReceipts, setDmReadReceipts] = useState<boolean>(user.dmReadReceipts !== false);
   const [uploadingIcon, setUploadingIcon] = useState(false);
+  const [uploadingBanner, setUploadingBanner] = useState(false);
   const [pendingCropFile, setPendingCropFile] = useState<File | null>(null);
 
   // Security / Password fields
@@ -115,7 +132,10 @@ export function AccountModal({
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const iconInputRef = useRef<HTMLInputElement | null>(null);
+  const bannerInputRef = useRef<HTMLInputElement | null>(null);
   const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
+  const bannerPreviewUrl = useAuthorizedMediaUrl(bannerId ? `/api/icons/${bannerId}` : null, token);
+  const previewFontFamily = getProfileFontFamily(profileFont);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -178,6 +198,49 @@ export function AccountModal({
     }
   }
 
+  async function handleBannerSelect(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setUploadingBanner(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const uploaded = await uploadCustomIcon(file, token);
+      setBannerId(uploaded.id);
+      const res = await apiRequest<{ user: UserProfile }>('/api/account/profile', {
+        method: 'PATCH',
+        token,
+        body: { bannerId: uploaded.id },
+      });
+      onUserUpdated(res.user);
+      setMessage('Profile banner uploaded and saved on NAS.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to upload profile banner.');
+    } finally {
+      setUploadingBanner(false);
+      if (bannerInputRef.current) bannerInputRef.current.value = '';
+    }
+  }
+
+  async function handleRemoveBanner() {
+    setSaving(true);
+    setError(null);
+    try {
+      const res = await apiRequest<{ user: UserProfile }>('/api/account/profile', {
+        method: 'PATCH',
+        token,
+        body: { bannerId: null },
+      });
+      setBannerId(null);
+      onUserUpdated(res.user);
+      setMessage('Custom profile banner removed.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to remove profile banner.');
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function handleSaveProfile(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
@@ -187,7 +250,19 @@ export function AccountModal({
       const res = await apiRequest<{ user: UserProfile }>('/api/account/profile', {
         method: 'PATCH',
         token,
-        body: { displayName, email, bio, avatarColor, iconId, presenceStatus, customStatus },
+        body: {
+          displayName,
+          email,
+          bio,
+          avatarColor,
+          iconId,
+          bannerId,
+          bannerColor,
+          profileFont,
+          dmReadReceipts,
+          presenceStatus,
+          customStatus,
+        },
       });
       onUserUpdated(res.user);
       setMessage('Profile updated.');
@@ -490,16 +565,63 @@ export function AccountModal({
 
             {tab === 'profile' && (
               <form onSubmit={handleSaveProfile} className="space-y-5 max-w-2xl">
-                {/* Discord-style live profile preview card */}
+                {/* Live profile preview card with banner & custom font */}
                 <div className="rounded-xl bg-[var(--rn-bg-main)] border border-[var(--rn-border)] overflow-hidden">
                   <div
-                    className="h-16 w-full"
+                    className="h-28 w-full relative overflow-hidden"
                     style={{
-                      background: `linear-gradient(120deg, ${avatarColor} 0%, ${avatarColor}55 100%)`,
+                      background: buildBannerGradient(bannerColor, avatarColor),
                     }}
-                  />
+                  >
+                    {bannerPreviewUrl && (
+                      <img
+                        src={bannerPreviewUrl}
+                        alt="Profile banner preview"
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-cover"
+                      />
+                    )}
+                    <div className="absolute inset-0 bg-gradient-to-b from-black/10 via-transparent to-black/35 pointer-events-none" />
+                    <div className="absolute top-2.5 right-2.5 flex items-center gap-1.5">
+                      <input
+                        ref={bannerInputRef}
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/gif,image/avif"
+                        onChange={(e) => void handleBannerSelect(e)}
+                        aria-label="Upload custom profile banner"
+                        className="hidden"
+                      />
+                      <button
+                        type="button"
+                        disabled={uploadingBanner}
+                        data-testid="upload-profile-banner-btn"
+                        onClick={() => bannerInputRef.current?.click()}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-black/55 hover:bg-black/75 text-[11px] font-medium text-white backdrop-blur-xs transition-colors"
+                      >
+                        <ImageIcon className="w-3.5 h-3.5" />
+                        <span>
+                          {uploadingBanner
+                            ? 'Uploading...'
+                            : bannerId
+                              ? 'Change Banner'
+                              : 'Upload Banner'}
+                        </span>
+                      </button>
+                      {bannerId && (
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={() => void handleRemoveBanner()}
+                          aria-label="Remove profile banner"
+                          className="p-1.5 rounded-lg bg-black/55 hover:bg-[#DC2626]/80 text-white backdrop-blur-xs transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  </div>
                   <div className="px-4 pb-4">
-                    <div className="flex flex-wrap items-end justify-between gap-3 -mt-7">
+                    <div className="flex flex-wrap items-end justify-between gap-3 -mt-8">
                       <div className="flex items-end gap-3 min-w-0">
                         <div className="relative shrink-0 rounded-full ring-4 ring-[var(--rn-bg-main)]">
                           <CustomIconImg
@@ -515,7 +637,11 @@ export function AccountModal({
                           />
                         </div>
                         <div className="pb-0.5 min-w-0">
-                          <p className="text-sm font-semibold text-[var(--rn-text-primary)] truncate">
+                          <p
+                            data-testid="account-preview-display-name"
+                            style={previewFontFamily ? { fontFamily: previewFontFamily } : undefined}
+                            className="text-base font-semibold text-[var(--rn-text-primary)] truncate"
+                          >
                             {displayName || user.username}
                           </p>
                           <p className="text-xs text-[var(--rn-text-muted)] truncate">
@@ -557,7 +683,7 @@ export function AccountModal({
                       </div>
                     </div>
                     <p className="mt-2.5 text-[11px] text-[var(--rn-text-muted)]">
-                      Supports PNG, JPG, WebP, and animated GIFs (animated GIFs stay animated).
+                      Supports PNG, JPG, WebP, and animated GIFs for both avatars and profile banners.
                     </p>
                   </div>
                 </div>
@@ -661,34 +787,155 @@ export function AccountModal({
                   </div>
                 </div>
 
-                <div>
-                  <span className="block text-xs font-medium text-[var(--rn-text-secondary)] mb-2">
-                    Banner &amp; fallback avatar accent
-                  </span>
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    {AVATAR_SWATCHES.map((swatch) => (
-                      <button
-                        key={swatch}
-                        type="button"
-                        onClick={() => setAvatarColor(swatch)}
-                        aria-label={`Select avatar color ${swatch}`}
-                        style={{ backgroundColor: swatch }}
-                        className={`w-7 h-7 rounded-full transition-transform ${
-                          avatarColor === swatch ? 'ring-2 ring-offset-2 ring-offset-[var(--rn-bg-surface)] ring-[var(--rn-text-primary)] scale-105' : ''
-                        }`}
-                      />
-                    ))}
-                    <label className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--rn-bg-main)] border border-[var(--rn-border)] text-[11px] text-[var(--rn-text-muted)] cursor-pointer">
-                      <span>Custom</span>
-                      <input
-                        type="color"
-                        aria-label="Custom profile accent color"
-                        value={avatarColor}
-                        onChange={(e) => setAvatarColor(e.target.value)}
-                        className="w-5 h-5 rounded cursor-pointer bg-transparent border-0"
-                      />
-                    </label>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  <div>
+                    <span className="block text-xs font-medium text-[var(--rn-text-secondary)] mb-2">
+                      Fallback avatar accent
+                    </span>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {AVATAR_SWATCHES.map((swatch) => (
+                        <button
+                          key={swatch}
+                          type="button"
+                          onClick={() => setAvatarColor(swatch)}
+                          aria-label={`Select avatar color ${swatch}`}
+                          style={{ backgroundColor: swatch }}
+                          className={`w-6 h-6 rounded-full transition-transform ${
+                            avatarColor === swatch
+                              ? 'ring-2 ring-offset-2 ring-offset-[var(--rn-bg-surface)] ring-[var(--rn-text-primary)] scale-105'
+                              : ''
+                          }`}
+                        />
+                      ))}
+                      <label className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[var(--rn-bg-main)] border border-[var(--rn-border)] text-[11px] text-[var(--rn-text-muted)] cursor-pointer">
+                        <span>Custom</span>
+                        <input
+                          type="color"
+                          aria-label="Custom profile accent color"
+                          value={avatarColor}
+                          onChange={(e) => setAvatarColor(e.target.value)}
+                          className="w-4 h-4 rounded cursor-pointer bg-transparent border-0"
+                        />
+                      </label>
+                    </div>
                   </div>
+
+                  <div>
+                    <div className="flex items-center justify-between mb-2">
+                      <span className="text-xs font-medium text-[var(--rn-text-secondary)]">
+                        Profile banner color
+                      </span>
+                      {bannerColor && (
+                        <button
+                          type="button"
+                          onClick={() => setBannerColor(null)}
+                          className="text-[11px] text-[var(--rn-accent)] hover:underline"
+                        >
+                          Match avatar
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      {BANNER_COLOR_PRESETS.map((swatch) => (
+                        <button
+                          key={swatch}
+                          type="button"
+                          onClick={() => setBannerColor(swatch)}
+                          aria-label={`Select banner color ${swatch}`}
+                          style={{ backgroundColor: swatch }}
+                          className={`w-6 h-6 rounded-full transition-transform ${
+                            bannerColor?.toUpperCase() === swatch.toUpperCase()
+                              ? 'ring-2 ring-offset-2 ring-offset-[var(--rn-bg-surface)] ring-[var(--rn-text-primary)] scale-105'
+                              : ''
+                          }`}
+                        />
+                      ))}
+                      <label className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[var(--rn-bg-main)] border border-[var(--rn-border)] text-[11px] text-[var(--rn-text-muted)] cursor-pointer">
+                        <span>Custom</span>
+                        <input
+                          type="color"
+                          aria-label="Custom profile banner color"
+                          value={bannerColor || avatarColor}
+                          onChange={(e) => setBannerColor(e.target.value.toUpperCase())}
+                          className="w-4 h-4 rounded cursor-pointer bg-transparent border-0"
+                        />
+                      </label>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Custom Profile Font Picker */}
+                <div className="pt-2 border-t border-[var(--rn-border)]">
+                  <div className="flex items-center justify-between gap-2 mb-2.5">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--rn-text-secondary)]">
+                      <Type className="w-3.5 h-3.5 text-[var(--rn-accent)]" />
+                      <span>Profile display font</span>
+                    </span>
+                    <span className="text-[11px] text-[var(--rn-text-muted)]">
+                      Shown on your profile card, member list &amp; chat name
+                    </span>
+                  </div>
+                  <div
+                    data-testid="profile-font-grid"
+                    className="grid grid-cols-2 sm:grid-cols-4 gap-2"
+                  >
+                    {PROFILE_FONTS.map((opt) => {
+                      const active = profileFont === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          data-testid={`profile-font-${opt.id}`}
+                          aria-pressed={active}
+                          onClick={() => setProfileFont(opt.id)}
+                          className={`px-3 py-2.5 rounded-xl border text-left transition-colors ${
+                            active
+                              ? 'border-[var(--rn-accent)] bg-[var(--rn-accent)]/12 text-[var(--rn-text-primary)]'
+                              : 'border-[var(--rn-border)] bg-[var(--rn-bg-main)] text-[var(--rn-text-secondary)] hover:border-[var(--rn-accent)]/50'
+                          }`}
+                        >
+                          <p
+                            style={{ fontFamily: opt.fontFamily }}
+                            className="text-sm font-semibold text-[var(--rn-text-primary)] truncate leading-snug"
+                          >
+                            {displayName || opt.sample}
+                          </p>
+                          <p className="text-[10px] text-[var(--rn-text-muted)] truncate mt-0.5">
+                            {opt.label}
+                          </p>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {/* DM Read Receipts Preference */}
+                <div className="p-3.5 rounded-xl bg-[var(--rn-bg-main)] border border-[var(--rn-border)] flex items-center justify-between gap-3">
+                  <div className="min-w-0">
+                    <p className="text-xs font-medium text-[var(--rn-text-primary)] flex items-center gap-1.5">
+                      <CheckCheck className="w-3.5 h-3.5 text-[var(--rn-accent)] shrink-0" />
+                      <span>Direct Message read checkmarks</span>
+                    </p>
+                    <p className="text-[11px] text-[var(--rn-text-muted)] mt-0.5">
+                      Show subtle sent/read checkmarks in private DMs when both people enable this setting.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={dmReadReceipts}
+                    data-testid="toggle-dm-read-receipts"
+                    onClick={() => setDmReadReceipts((prev) => !prev)}
+                    className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors ${
+                      dmReadReceipts ? 'bg-[var(--rn-accent)]' : 'bg-[var(--rn-bg-elevated)] border border-[var(--rn-border)]'
+                    }`}
+                  >
+                    <span
+                      className={`inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform ${
+                        dmReadReceipts ? 'translate-x-6' : 'translate-x-1'
+                      }`}
+                    />
+                  </button>
                 </div>
 
                 <div className="pt-3 border-t border-[var(--rn-border)] flex justify-end gap-2">

@@ -12,6 +12,7 @@ import type {
   EncryptedForumPost,
   EncryptedMessage,
   ForumThreadSummary,
+  ReadStateSnapshot,
   ServerMember,
   ServerSummary,
   UserProfile,
@@ -20,6 +21,7 @@ import type {
 } from './shared/types';
 import { isUserMentioned } from './shared/markdown';
 import { getMessagePreviewText, shouldDispatchNotification } from './shared/chatEnhancements';
+import { applyServerOrder, sanitizeServerOrderIds } from './shared/chatFeatures';
 import { reconcileFetchedMessages, upsertMessageInList } from './shared/messageSync';
 import { ApiError, apiRequest } from './client/api';
 import {
@@ -157,6 +159,21 @@ export default function App() {
   const [unreadByChannel, setUnreadByChannel] = useState<Record<string, number>>({});
   const [mentionsByChannel, setMentionsByChannel] = useState<Record<string, number>>({});
   const [unreadByDm, setUnreadByDm] = useState<Record<string, number>>({});
+  const [readStates, setReadStates] = useState<ReadStateSnapshot>({
+    channels: {},
+    dms: {},
+    dmPartnerReads: {},
+  });
+  const serverOrderRef = useRef<string[]>(
+    (() => {
+      try {
+        const raw = window.localStorage.getItem('relaynas_server_order_v1');
+        return raw ? sanitizeServerOrderIds(JSON.parse(raw)) : [];
+      } catch {
+        return [];
+      }
+    })()
+  );
 
   const [dmThreads, setDmThreads] = useState<DmThreadSummary[]>([]);
   const [activeDmThreadId, setActiveDmThreadId] = useState<string | null>(null);
@@ -574,13 +591,14 @@ export default function App() {
   const fetchServers = useCallback(async () => {
     if (!token) return;
     const res = await apiRequest<{ servers: ServerSummary[] }>('/api/servers', { token });
-    serversRef.current = res.servers;
-    setServers(res.servers);
-    await ensureRoomKeys(res.servers);
+    const ordered = applyServerOrder(res.servers, serverOrderRef.current);
+    serversRef.current = ordered;
+    setServers(ordered);
+    await ensureRoomKeys(ordered);
 
-    if (res.servers.length > 0) {
+    if (ordered.length > 0) {
       const currentSrv =
-        res.servers.find((s) => s.id === activeServerRef.current) || res.servers[0];
+        ordered.find((s) => s.id === activeServerRef.current) || ordered[0];
       activeServerRef.current = currentSrv.id;
       setActiveServerId(currentSrv.id);
       const currentCh =
@@ -596,6 +614,83 @@ export default function App() {
       setActiveChannelId(null);
     }
   }, [token, ensureRoomKeys]);
+
+  const fetchReadStates = useCallback(async () => {
+    if (!token) return;
+    try {
+      const snapshot = await apiRequest<ReadStateSnapshot>('/api/read-states', { token });
+      setReadStates(snapshot);
+    } catch {
+      // Non-fatal
+    }
+  }, [token]);
+
+  const handleMarkRead = useCallback(
+    async (
+      scope: 'channel' | 'dm',
+      targetId: string,
+      lastReadMessageId: string | null,
+      lastReadAt: number
+    ) => {
+      if (!token || !targetId) return;
+      const safeAt = Number.isFinite(lastReadAt) && lastReadAt > 0 ? Math.floor(lastReadAt) : Date.now();
+      setReadStates((prev) => {
+        const bucketKey = scope === 'channel' ? 'channels' : 'dms';
+        const existing = prev[bucketKey][targetId];
+        if (existing && existing.lastReadAt >= safeAt) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [bucketKey]: {
+            ...prev[bucketKey],
+            [targetId]: {
+              lastReadMessageId: lastReadMessageId || existing?.lastReadMessageId || null,
+              lastReadAt: safeAt,
+            },
+          },
+        };
+      });
+      try {
+        await apiRequest('/api/read-states', {
+          method: 'POST',
+          token,
+          body: { scope, targetId, lastReadMessageId, lastReadAt: safeAt },
+        });
+      } catch {
+        // Ignore transient network errors
+      }
+    },
+    [token]
+  );
+
+  const handleReorderServers = useCallback(
+    async (orderedIds: string[]) => {
+      const clean = sanitizeServerOrderIds(orderedIds);
+      serverOrderRef.current = clean;
+      try {
+        window.localStorage.setItem('relaynas_server_order_v1', JSON.stringify(clean));
+      } catch {
+        // Ignore storage errors
+      }
+      setServers((prev) => {
+        const next = applyServerOrder(prev, clean);
+        serversRef.current = next;
+        return next;
+      });
+      if (!token) return;
+      try {
+        await apiRequest('/api/users/me/server-order', {
+          method: 'PUT',
+          token,
+          body: { serverOrder: clean },
+        });
+      } catch {
+        // Local mirror still keeps the order until next sync
+      }
+    },
+    [token]
+  );
 
   const fetchMembers = useCallback(async () => {
     if (!token || !activeServerRef.current) return;
@@ -1303,6 +1398,7 @@ export default function App() {
     void fetchDmThreads();
     void fetchCustomReactions();
     void fetchVoiceIceConfig();
+    void fetchReadStates();
     apiRequest<{
       user: UserProfile;
       activeSessions: number;
@@ -1312,6 +1408,20 @@ export default function App() {
       .then((me) => {
         setUser(me.user);
         setActiveSessions(me.activeSessions);
+        if (Array.isArray(me.user.serverOrder) && me.user.serverOrder.length > 0) {
+          const cleanOrder = sanitizeServerOrderIds(me.user.serverOrder);
+          serverOrderRef.current = cleanOrder;
+          try {
+            window.localStorage.setItem('relaynas_server_order_v1', JSON.stringify(cleanOrder));
+          } catch {
+            // ignore
+          }
+          setServers((prev) => {
+            const next = applyServerOrder(prev, cleanOrder);
+            serversRef.current = next;
+            return next;
+          });
+        }
         if (typeof me.clientMediaCacheMaxMb === 'number') {
           setMediaCacheMaxMb(me.clientMediaCacheMaxMb);
         }
@@ -1332,7 +1442,7 @@ export default function App() {
           }
         }
       });
-  }, [token, fetchServers, fetchDmThreads, fetchCustomReactions, fetchVoiceIceConfig, forceReauthSignOut]);
+  }, [token, fetchServers, fetchDmThreads, fetchCustomReactions, fetchVoiceIceConfig, fetchReadStates, forceReauthSignOut]);
 
   // Multi-window / multi-tab re-auth sync when password is changed in another window on the same device
   useEffect(() => {
@@ -1853,6 +1963,29 @@ export default function App() {
               void fetchDmThreads();
               break;
             }
+            case 'dm:read': {
+              const tId = String(event.threadId || '');
+              const readAt = Number(event.lastReadAt || 0);
+              const readMsgId = event.lastReadMessageId ? String(event.lastReadMessageId) : null;
+              if (tId && readAt > 0) {
+                setReadStates((prev) => {
+                  const current = prev.dmPartnerReads[tId];
+                  const nextAt = Math.max(current?.lastReadAt || 0, readAt);
+                  return {
+                    ...prev,
+                    dmPartnerReads: {
+                      ...prev.dmPartnerReads,
+                      [tId]: {
+                        enabled: event.enabled !== false,
+                        lastReadMessageId: readMsgId || current?.lastReadMessageId || null,
+                        lastReadAt: nextAt,
+                      },
+                    },
+                  };
+                });
+              }
+              break;
+            }
             case 'custom-reaction:created':
             case 'custom-reaction:deleted': {
               void fetchCustomReactions();
@@ -1901,6 +2034,9 @@ export default function App() {
                   (!event.channelId || event.channelId === activeChannelRef.current))
               ) {
                 void fetchMessages();
+                if (event.type === 'user:updated') {
+                  void fetchReadStates();
+                }
                 if (event.retentionChanged) {
                   void fetchForumThreads();
                 }
@@ -2231,6 +2367,9 @@ export default function App() {
         unreadByChannel={unreadByChannel}
         mentionsByChannel={mentionsByChannel}
         unreadByDm={unreadByDm}
+        readStates={readStates}
+        onMarkRead={handleMarkRead}
+        onReorderServers={handleReorderServers}
         dmThreads={dmThreads}
         activeDmThreadId={activeDmThreadId}
         dmMessages={dmMessages}

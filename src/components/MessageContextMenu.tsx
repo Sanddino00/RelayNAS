@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   Copy,
   Eye,
+  Forward,
   History,
   Pencil,
   Pin,
@@ -20,6 +21,7 @@ export interface MessageContextMenuProps {
   isPinned?: boolean;
   canReact: boolean;
   canReply: boolean;
+  canForward?: boolean;
   canEdit: boolean;
   hasEditHistory: boolean;
   canPin: boolean;
@@ -29,6 +31,7 @@ export interface MessageContextMenuProps {
   onQuickReact: (emoji: string) => void;
   onOpenReactionPicker: () => void;
   onReply: () => void;
+  onForward?: () => void;
   onEdit: () => void;
   onViewEditHistory: () => void;
   onTogglePin: () => void;
@@ -43,6 +46,7 @@ export function MessageContextMenu({
   isPinned = false,
   canReact,
   canReply,
+  canForward = false,
   canEdit,
   hasEditHistory,
   canPin,
@@ -52,6 +56,7 @@ export function MessageContextMenu({
   onQuickReact,
   onOpenReactionPicker,
   onReply,
+  onForward,
   onEdit,
   onViewEditHistory,
   onTogglePin,
@@ -169,6 +174,18 @@ export function MessageContextMenu({
           >
             <Reply className="w-3.5 h-3.5 text-[var(--rn-text-muted)] shrink-0" />
             <span>Reply</span>
+          </button>
+        )}
+
+        {canForward && onForward && (
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => runAction(onForward)}
+            className="w-full flex items-center gap-2.5 px-2.5 py-2 rounded-lg text-[var(--rn-text-primary)] hover:bg-[var(--rn-hover)] text-left"
+          >
+            <Forward className="w-3.5 h-3.5 text-[var(--rn-text-muted)] shrink-0" />
+            <span>Forward Message</span>
           </button>
         )}
 
