@@ -79,7 +79,7 @@ import {
 } from './client/desktopBridge';
 import { AuthScreen, type ReauthNotice } from './components/AuthScreen';
 import { ChatWorkspace } from './components/ChatWorkspace';
-import { AdminDashboard } from './components/AdminDashboard';
+import { AdminDashboard, type AdminSection } from './components/AdminDashboard';
 import { DesktopUpdateBanner } from './components/DesktopUpdateBanner';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { shouldAllowNativeContextMenu } from './shared/contextMenu';
@@ -114,6 +114,7 @@ export default function App() {
   const [reauthNotice, setReauthNotice] = useState<ReauthNotice | null>(null);
 
   const [view, setView] = useState<'chat' | 'admin'>('chat');
+  const [adminInitialSection, setAdminInitialSection] = useState<AdminSection>('overview');
   const [navMode, setNavMode] = useState<'servers' | 'dms'>('servers');
 
   const [servers, setServers] = useState<ServerSummary[]>([]);
@@ -2311,6 +2312,9 @@ export default function App() {
         <AdminDashboard
           token={token}
           currentUser={user}
+          initialSection={adminInitialSection}
+          customReactions={customReactions}
+          onRefreshCustomReactions={fetchCustomReactions}
           onReturnToChat={() => {
             setView('chat');
             void fetchVoiceIceConfig();
@@ -2416,7 +2420,14 @@ export default function App() {
         onDmMessageCreated={handleDmMessageCreated}
         onRefreshCustomReactions={fetchCustomReactions}
         onUserUpdated={setUser}
-        onOpenAdmin={() => setView('admin')}
+        onOpenAdmin={() => {
+          setAdminInitialSection('overview');
+          setView('admin');
+        }}
+        onOpenAdminReactions={() => {
+          setAdminInitialSection('reactions');
+          setView('admin');
+        }}
         onLogout={handleLogout}
       />
       <DesktopUpdateBanner />

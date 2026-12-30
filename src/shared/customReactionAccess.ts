@@ -54,7 +54,7 @@ export function filterAccessibleCustomReactions<T extends { serverId: string | n
     activeServerId?: string | null;
   }
 ): T[] {
-  return reactions.filter((r) => {
+  const filtered = reactions.filter((r) => {
     if (
       !canUserAccessCustomReaction({
         reactionServerId: r.serverId,
@@ -65,10 +65,21 @@ export function filterAccessibleCustomReactions<T extends { serverId: string | n
       return false;
     }
     if (opts.scope === 'server') {
+      if (opts.userGlobalRole === 'admin') {
+        return true;
+      }
       return r.serverId === null || (Boolean(opts.activeServerId) && r.serverId === opts.activeServerId);
     }
     return true;
   });
+
+  if (opts.scope === 'server' && opts.userGlobalRole === 'admin' && opts.activeServerId) {
+    const rank = (serverId: string | null) =>
+      serverId === opts.activeServerId ? 0 : serverId === null ? 1 : 2;
+    return [...filtered].sort((a, b) => rank(a.serverId) - rank(b.serverId));
+  }
+
+  return filtered;
 }
 
 export function canUserUploadCustomReaction(opts: {

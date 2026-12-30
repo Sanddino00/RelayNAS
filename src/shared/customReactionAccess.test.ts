@@ -197,7 +197,7 @@ test('filterAccessibleCustomReactions filters DM and server pickers accurately',
     ['r_global', 'r_alpha', 'r_beta']
   );
 
-  // Member of Alpha viewing Alpha server channel: global + Alpha
+  // Member of Alpha viewing Alpha server channel: global + Alpha only
   assert.deepEqual(
     filterAccessibleCustomReactions(all, {
       userGlobalRole: 'user',
@@ -206,5 +206,16 @@ test('filterAccessibleCustomReactions filters DM and server pickers accurately',
       activeServerId: 'srv_alpha',
     }).map((r) => r.id),
     ['r_global', 'r_alpha']
+  );
+
+  // Admin viewing Alpha server channel: ALL servers' reactions (Alpha + global + Beta)
+  assert.deepEqual(
+    filterAccessibleCustomReactions(all, {
+      userGlobalRole: 'admin',
+      memberServerIds: new Set(),
+      scope: 'server',
+      activeServerId: 'srv_alpha',
+    }).map((r) => r.id),
+    ['r_alpha', 'r_global', 'r_beta']
   );
 });

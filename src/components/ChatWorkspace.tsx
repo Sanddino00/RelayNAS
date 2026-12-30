@@ -342,6 +342,7 @@ interface ChatWorkspaceProps {
   onRefreshCustomReactions: () => Promise<void>;
   onUserUpdated: (user: UserProfile) => void;
   onOpenAdmin: () => void;
+  onOpenAdminReactions?: () => void;
   onLogout: () => void;
 }
 
@@ -580,6 +581,7 @@ export function ChatWorkspace({
   onRefreshCustomReactions,
   onUserUpdated,
   onOpenAdmin,
+  onOpenAdminReactions,
   onLogout,
 }: ChatWorkspaceProps) {
   const [composerText, setComposerText] = useState('');
@@ -2656,18 +2658,32 @@ export function ChatWorkspace({
             <span className="text-[11px] font-medium text-[var(--rn-text-muted)]">
               Custom Media Reactions
             </span>
-            {activeServer && (effectivePermissions.manageCustomReactions || user.globalRole === 'admin') && (
-              <button
-                type="button"
-                onClick={() => {
-                  setPickerMsgId(null);
-                  setServerSettingsTab('reactions');
-                }}
-                className="text-[11px] text-[var(--rn-accent)] hover:underline"
-              >
-                + Upload custom
-              </button>
-            )}
+            <div className="flex items-center gap-2">
+              {activeServer && (effectivePermissions.manageCustomReactions || user.globalRole === 'admin') && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickerMsgId(null);
+                    setServerSettingsTab('reactions');
+                  }}
+                  className="text-[11px] text-[var(--rn-accent)] hover:underline"
+                >
+                  + Upload custom
+                </button>
+              )}
+              {user.globalRole === 'admin' && onOpenAdminReactions && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPickerMsgId(null);
+                    onOpenAdminReactions();
+                  }}
+                  className="text-[11px] text-[var(--rn-accent)] hover:underline"
+                >
+                  + Global
+                </button>
+              )}
+            </div>
           </div>
           {availableCustomReactions.length === 0 ? (
             <p className="text-[11px] text-[var(--rn-text-muted)]">
@@ -2675,18 +2691,24 @@ export function ChatWorkspace({
             </p>
           ) : (
             <div className="flex items-center flex-wrap gap-1.5">
-              {availableCustomReactions.map((cr) => (
-                <button
-                  key={cr.id}
-                  type="button"
-                  onClick={() => handleToggleReaction(msgId, `custom:${cr.id}`, isDm)}
-                  title={`:${cr.name}: (${cr.mediaKind})`}
-                  aria-label={`React with custom ${cr.name}`}
-                  className="p-1 rounded-md hover:bg-[var(--rn-hover)] border border-transparent hover:border-[var(--rn-border)] flex items-center gap-1"
-                >
-                  <CustomReactionMedia reaction={cr} token={token} sizeClass="w-6 h-6" />
-                </button>
-              ))}
+              {availableCustomReactions.map((cr) => {
+                const originServer = cr.serverId
+                  ? servers.find((s) => s.id === cr.serverId)?.name
+                  : null;
+                const scopeLabel = cr.serverId === null ? 'Global' : originServer || 'Server';
+                return (
+                  <button
+                    key={cr.id}
+                    type="button"
+                    onClick={() => handleToggleReaction(msgId, `custom:${cr.id}`, isDm)}
+                    title={`:${cr.name}: · ${scopeLabel} (${cr.mediaKind})`}
+                    aria-label={`React with custom ${cr.name}`}
+                    className="p-1 rounded-md hover:bg-[var(--rn-hover)] border border-transparent hover:border-[var(--rn-border)] flex items-center gap-1"
+                  >
+                    <CustomReactionMedia reaction={cr} token={token} sizeClass="w-6 h-6" />
+                  </button>
+                );
+              })}
             </div>
           )}
         </div>

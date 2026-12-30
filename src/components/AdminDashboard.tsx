@@ -18,11 +18,16 @@ import {
   Radio,
   Cpu,
   FolderOpen,
+  SmilePlus,
+  Upload,
+  Globe,
 } from 'lucide-react';
 import { AdminFileBrowser } from './AdminFileBrowser';
+import { CustomReactionMedia } from './MediaAsset';
 import type {
   CleanupPreview,
   CleanupRunResult,
+  CustomReaction,
   DmAllowlistEntry,
   GlobalRole,
   MemoryUsageInfo,
@@ -37,6 +42,7 @@ import {
   fetchAuthorizedBlob,
   formatBytesClient,
   formatRetentionClient,
+  uploadCustomReaction,
 } from '../client/api';
 import { copyTextToClipboard } from '../client/cryptoClient';
 import {
@@ -45,22 +51,26 @@ import {
   isPresetRetention,
 } from '../shared/retentionPresets';
 
-interface AdminDashboardProps {
-  token: string;
-  currentUser: UserProfile;
-  onReturnToChat: () => void;
-  onServersChanged: () => Promise<void>;
-}
-
-type AdminSection =
+export type AdminSection =
   | 'overview'
   | 'files'
+  | 'reactions'
   | 'storage'
   | 'cleanup'
   | 'bandwidth'
   | 'turn'
   | 'users'
   | 'deploy';
+
+interface AdminDashboardProps {
+  token: string;
+  currentUser: UserProfile;
+  initialSection?: AdminSection;
+  customReactions: CustomReaction[];
+  onRefreshCustomReactions: () => Promise<void>;
+  onReturnToChat: () => void;
+  onServersChanged: () => Promise<void>;
+}
 
 interface AdminOverviewResponse {
   config: NasRuntimeConfig;
@@ -108,10 +118,16 @@ interface AdminUpdateStatusResponse {
 export function AdminDashboard({
   token,
   currentUser,
+  initialSection = 'overview',
+  customReactions,
+  onRefreshCustomReactions,
   onReturnToChat,
   onServersChanged,
 }: AdminDashboardProps) {
-  const [section, setSection] = useState<AdminSection>('overview');
+  const [section, setSection] = useState<AdminSection>(initialSection);
+  const [globalReactionName, setGlobalReactionName] = useState('');
+  const [globalReactionFile, setGlobalReactionFile] = useState<File | null>(null);
+  const globalReactionFileRef = React.useRef<HTMLInputElement | null>(null);
   const [data, setData] = useState<AdminOverviewResponse | null>(null);
   const [truenasFiles, setTruenasFiles] = useState<TrueNasFilesResponse | null>(null);
   const [activeFileTab, setActiveFileTab] = useState<
@@ -614,6 +630,53 @@ export function AdminDashboard({
     }
   }
 
+  async function handleUploadGlobalReaction(e: React.FormEvent) {
+    e.preventDefault();
+    if (!globalReactionFile) return;
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const created = await uploadCustomReaction(
+        globalReactionFile,
+        globalReactionName,
+        null,
+        token
+      );
+      setGlobalReactionName('');
+      setGlobalReactionFile(null);
+      if (globalReactionFileRef.current) globalReactionFileRef.current.value = '';
+      await Promise.all([onRefreshCustomReactions(), loadOverview()]);
+      setNotice(
+        `Added global reaction :${created.name}: (${created.mediaKind}) — stored compressed at ${formatBytesClient(
+          created.compressedSize
+        )} (from ${formatBytesClient(created.originalSize)}).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to upload global custom reaction.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleDeleteCustomReaction(reactionId: string) {
+    setBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/custom-reactions/${encodeURIComponent(reactionId)}`, {
+        method: 'DELETE',
+        token,
+      });
+      await Promise.all([onRefreshCustomReactions(), loadOverview()]);
+      setNotice('Custom reaction deleted.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to delete custom reaction.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleDownloadBundle() {
     setBusy(true);
     setError(null);
@@ -699,6 +762,7 @@ export function AdminDashboard({
   }> = [
     { id: 'overview', label: 'Overview', icon: Server },
     { id: 'files', label: 'File Browser', icon: FolderOpen },
+    { id: 'reactions', label: 'Global Reactions', icon: SmilePlus },
     { id: 'storage', label: 'Storage & NAS Paths', icon: HardDrive },
     { id: 'cleanup', label: 'Storage Cleanup', icon: Sparkles },
     { id: 'bandwidth', label: 'RAM, Bandwidth & Retention', icon: Gauge },
@@ -2532,6 +2596,154 @@ export function AdminDashboard({
                   </section>
                 </div>
               )}
+
+              {/* GLOBAL CUSTOM REACTIONS */}
+              {section === 'reactions' && (() => {
+                const globalReactions = customReactions.filter((r) => r.serverId === null);
+                const serverReactions = customReactions.filter((r) => r.serverId !== null);
+                const serverNameById = new Map((data?.servers || []).map((s) => [s.id, s.name]));
+                return (
+                  <div className="space-y-6" data-testid="admin-global-reactions-section">
+                    <section className="rounded-xl bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] p-6">
+                      <div className="flex items-center gap-2.5">
+                        <Globe className="w-4 h-4 text-[var(--rn-accent)]" />
+                        <h2 className="text-base font-semibold text-[var(--rn-text-primary)]">
+                          Upload Global Custom Reaction
+                        </h2>
+                      </div>
+                      <p className="mt-1.5 text-xs text-[var(--rn-text-muted)] leading-relaxed">
+                        Global reactions are available to every user across all servers, forums, and private messages. Supports PNG, JPG, WebP, AVIF, GIF, and MP4/WebM/MOV/OGG up to{' '}
+                        <span className="font-mono text-[var(--rn-text-primary)]">100 MB</span> (gzip-compressed on NAS).
+                      </p>
+
+                      <form onSubmit={handleUploadGlobalReaction} className="mt-4 grid grid-cols-1 sm:grid-cols-12 gap-3 items-end">
+                        <div className="sm:col-span-4">
+                          <label htmlFor="admin-global-cr-name" className="block text-xs font-medium text-[var(--rn-text-secondary)] mb-1">
+                            Shortcode name
+                          </label>
+                          <input
+                            id="admin-global-cr-name"
+                            data-testid="admin-global-reaction-name"
+                            type="text"
+                            value={globalReactionName}
+                            onChange={(e) => setGlobalReactionName(e.target.value)}
+                            placeholder="e.g. truenas_gg"
+                            className="w-full px-3 py-2 text-xs font-mono rounded-lg bg-[var(--rn-input-bg)] border border-[var(--rn-border)] text-[var(--rn-text-primary)] focus:outline-none focus:border-[var(--rn-accent)]"
+                          />
+                        </div>
+                        <div className="sm:col-span-5">
+                          <label htmlFor="admin-global-cr-file" className="block text-xs font-medium text-[var(--rn-text-secondary)] mb-1">
+                            Media file (max 100 MB)
+                          </label>
+                          <input
+                            ref={globalReactionFileRef}
+                            id="admin-global-cr-file"
+                            data-testid="admin-global-reaction-file"
+                            type="file"
+                            required
+                            accept="image/png,image/jpeg,image/webp,image/gif,image/avif,video/mp4,video/webm,video/quicktime,video/ogg"
+                            onChange={(e) => setGlobalReactionFile(e.target.files?.[0] || null)}
+                            className="w-full text-xs text-[var(--rn-text-secondary)] file:mr-2.5 file:px-3 file:py-1.5 file:rounded-md file:border-0 file:bg-[var(--rn-bg-elevated)] file:text-[var(--rn-text-primary)] file:text-xs"
+                          />
+                        </div>
+                        <div className="sm:col-span-3">
+                          <button
+                            type="submit"
+                            data-testid="admin-global-reaction-submit"
+                            disabled={busy || !globalReactionFile}
+                            className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-lg bg-[var(--rn-accent)] hover:bg-[var(--rn-accent-hover)] disabled:opacity-50 text-xs font-medium text-white"
+                          >
+                            <Upload className="w-3.5 h-3.5" />
+                            <span>{busy ? 'Uploading...' : 'Upload Global'}</span>
+                          </button>
+                        </div>
+                      </form>
+                    </section>
+
+                    <section className="rounded-xl bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] p-6">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--rn-text-muted)] mb-3">
+                        Global Reactions ({globalReactions.length})
+                      </h3>
+                      {globalReactions.length === 0 ? (
+                        <p className="text-xs text-[var(--rn-text-muted)]">
+                          No global custom reactions uploaded yet. Upload an image, GIF, or video clip above to make it available everywhere.
+                        </p>
+                      ) : (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                          {globalReactions.map((r) => (
+                            <div
+                              key={r.id}
+                              data-testid={`admin-global-reaction-card-${r.name}`}
+                              className="p-3 rounded-lg bg-[var(--rn-bg-main)] border border-[var(--rn-border)] flex items-center justify-between gap-3"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <CustomReactionMedia reaction={r} token={token} sizeClass="w-10 h-10" />
+                                <div className="min-w-0">
+                                  <p className="text-xs font-mono font-medium text-[var(--rn-text-primary)] truncate">
+                                    :{r.name}:
+                                  </p>
+                                  <p className="text-[11px] text-[var(--rn-text-muted)] font-mono tabular-nums">
+                                    GLOBAL · {r.mediaKind.toUpperCase()} · {formatBytesClient(r.compressedSize)} gz
+                                  </p>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDeleteCustomReaction(r.id)}
+                                aria-label={`Delete global reaction ${r.name}`}
+                                className="p-1.5 rounded-md text-[var(--rn-text-muted)] hover:text-[#EF4444] hover:bg-[#DC2626]/15 shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </section>
+
+                    {serverReactions.length > 0 && (
+                      <section className="rounded-xl bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] p-6">
+                        <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--rn-text-muted)] mb-3">
+                          Server-Scoped Reactions ({serverReactions.length})
+                        </h3>
+                        <p className="text-xs text-[var(--rn-text-muted)] mb-3">
+                          Server reactions are usable by members of that server and by administrators across all servers and DMs.
+                        </p>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                          {serverReactions.map((r) => (
+                            <div
+                              key={r.id}
+                              className="p-3 rounded-lg bg-[var(--rn-bg-main)] border border-[var(--rn-border)] flex items-center justify-between gap-3"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <CustomReactionMedia reaction={r} token={token} sizeClass="w-10 h-10" />
+                                <div className="min-w-0">
+                                  <p className="text-xs font-mono font-medium text-[var(--rn-text-primary)] truncate">
+                                    :{r.name}:
+                                  </p>
+                                  <p className="text-[11px] text-[var(--rn-text-muted)] truncate">
+                                    {serverNameById.get(r.serverId || '') || 'Server'} · {formatBytesClient(r.compressedSize)} gz
+                                  </p>
+                                </div>
+                              </div>
+                              <button
+                                type="button"
+                                disabled={busy}
+                                onClick={() => void handleDeleteCustomReaction(r.id)}
+                                aria-label={`Delete custom reaction ${r.name}`}
+                                className="p-1.5 rounded-md text-[var(--rn-text-muted)] hover:text-[#EF4444] hover:bg-[#DC2626]/15 shrink-0"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    )}
+                  </div>
+                );
+              })()}
             </>
           )}
         </div>

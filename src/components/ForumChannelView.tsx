@@ -43,6 +43,7 @@ import {
   resolveVisibleMessageText,
   type ForumSolvedFilter,
 } from '../shared/chatEnhancements';
+import { filterAccessibleCustomReactions } from '../shared/customReactionAccess';
 import {
   applyMentionSuggestion,
   buildMentionSuggestions,
@@ -450,8 +451,14 @@ export function ForumChannelView({
   }, [customReactions]);
 
   const availableCustomReactions = useMemo(
-    () => customReactions.filter((r) => r.serverId === null || r.serverId === channel.serverId),
-    [customReactions, channel.serverId]
+    () =>
+      filterAccessibleCustomReactions(customReactions, {
+        userGlobalRole: user.globalRole,
+        memberServerIds: new Set([channel.serverId]),
+        scope: 'server',
+        activeServerId: channel.serverId,
+      }),
+    [customReactions, user.globalRole, channel.serverId]
   );
 
   // Decrypt starter previews for thread cards
