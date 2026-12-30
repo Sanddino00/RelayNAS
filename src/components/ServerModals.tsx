@@ -1912,7 +1912,7 @@ export function ServerSettingsModal({
       const created = await uploadCustomReaction(
         reactionFile,
         reactionName,
-        reactionScopeGlobal ? null : server.id,
+        currentUser.globalRole === 'admin' && reactionScopeGlobal ? null : server.id,
         token
       );
       setReactionName('');
@@ -3445,15 +3445,17 @@ export function ServerSettingsModal({
                     </div>
                   </div>
 
-                  <label className="inline-flex items-center gap-2 text-xs text-[var(--rn-text-muted)]">
-                    <input
-                      type="checkbox"
-                      checked={reactionScopeGlobal}
-                      onChange={(e) => setReactionScopeGlobal(e.target.checked)}
-                      className="rounded"
-                    />
-                    <span>Make available globally across all servers & private DMs</span>
-                  </label>
+                  {currentUser.globalRole === 'admin' && (
+                    <label className="inline-flex items-center gap-2 text-xs text-[var(--rn-text-muted)]">
+                      <input
+                        type="checkbox"
+                        checked={reactionScopeGlobal}
+                        onChange={(e) => setReactionScopeGlobal(e.target.checked)}
+                        className="rounded"
+                      />
+                      <span>Make available globally across all servers & private DMs</span>
+                    </label>
+                  )}
                 </form>
               )}
 
@@ -3471,7 +3473,7 @@ export function ServerSettingsModal({
                       const canRemove =
                         currentUser.globalRole === 'admin' ||
                         r.uploaderId === currentUser.id ||
-                        permissions.manageCustomReactions;
+                        (r.serverId === server.id && permissions.manageCustomReactions);
                       return (
                         <div
                           key={r.id}

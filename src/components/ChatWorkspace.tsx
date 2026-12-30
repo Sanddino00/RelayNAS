@@ -94,6 +94,7 @@ import {
   buildBannerGradient,
   getProfileFontFamily,
 } from '../shared/profileCustomization';
+import { filterAccessibleCustomReactions } from '../shared/customReactionAccess';
 import { isUserMentioned, messageMatchesSearch } from '../shared/markdown';
 import {
   classifyAttachmentPreviewKind,
@@ -928,10 +929,13 @@ export function ChatWorkspace({
   for (const r of customReactions) {
     customReactionMap.set(r.id, r);
   }
-  const availableCustomReactions =
-    navMode === 'dms'
-      ? customReactions
-      : customReactions.filter((r) => r.serverId === null || r.serverId === activeServerId);
+  const memberServerIdSet = new Set(servers.map((s) => s.id));
+  const availableCustomReactions = filterAccessibleCustomReactions(customReactions, {
+    userGlobalRole: user.globalRole,
+    memberServerIds: memberServerIdSet,
+    scope: navMode === 'dms' ? 'dm' : 'server',
+    activeServerId,
+  });
 
   // Effective 31 Discord permissions in active server (merging ALL assigned roles)
   const currentMembership = members.find((m) => m.userId === user.id);

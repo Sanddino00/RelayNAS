@@ -2028,6 +2028,14 @@ export default function App() {
               void fetchMembers();
               void fetchDmThreads();
               if (
+                event.type === 'server:created' ||
+                event.type === 'server:deleted' ||
+                event.type === 'member:updated' ||
+                event.type === 'user:updated'
+              ) {
+                void fetchCustomReactions();
+              }
+              if (
                 event.botUpdated ||
                 event.type === 'user:updated' ||
                 (event.retentionChanged &&

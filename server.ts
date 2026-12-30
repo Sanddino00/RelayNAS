@@ -34,6 +34,12 @@ import {
 } from './src/shared/profileCustomization';
 import { sanitizeServerOrderIds } from './src/shared/chatFeatures';
 import {
+  canUserAccessCustomReaction,
+  canUserUploadCustomReaction,
+  canUserUseCustomReactionInContext,
+  extractCustomReactionId,
+} from './src/shared/customReactionAccess';
+import {
   initDatabaseContext,
   saveNasConfig,
   rebindDatabasePath,
@@ -47,7 +53,10 @@ import {
   getDmThreadsForUser,
   getOrCreateDmThread,
   getDmMessages,
-  getCustomReactions,
+  getAccessibleCustomReactionsForUser,
+  getUserMemberServerIds,
+  getServerAudienceUserIds,
+  isCustomReactionUsedInUserDm,
   recordAuditLog,
   getAuditLogs,
   runRetentionSweep,
@@ -1577,9 +1586,60 @@ app.get('/api/icons/:iconId', requireAuth, async (req: AuthedRequest, res) => {
 // Custom Reaction Icons (Images, GIFs & Videos up to 100 MB, Gzipped on NAS)
 // ============================================================================
 
+function validateCustomReactionUsageForUser(
+  user: UserProfile,
+  emoji: string,
+  targetScope: 'channel' | 'forum' | 'dm',
+  targetServerId?: string | null
+): { allowed: true } | { allowed: false; status: number; error: string } {
+  const customId = extractCustomReactionId(emoji);
+  if (!customId) {
+    return { allowed: true };
+  }
+
+  const row = ctx.db
+    .prepare('SELECT id, server_id FROM custom_reactions WHERE id = ?')
+    .get(customId) as { id: string; server_id: string | null } | undefined;
+
+  if (!row) {
+    return { allowed: false, status: 404, error: 'Custom reaction not found.' };
+  }
+
+  const memberServerIds = getUserMemberServerIds(ctx.db, user.id);
+  const ok = canUserUseCustomReactionInContext({
+    reactionServerId: row.server_id ? String(row.server_id) : null,
+    userGlobalRole: user.globalRole,
+    memberServerIds,
+    targetScope,
+    targetServerId,
+  });
+
+  if (!ok) {
+    return {
+      allowed: false,
+      status: 403,
+      error: 'You do not have permission to use custom reactions from this server.',
+    };
+  }
+
+  return { allowed: true };
+}
+
 app.get('/api/custom-reactions', requireAuth, (req: AuthedRequest, res) => {
   const serverId = typeof req.query.serverId === 'string' && req.query.serverId ? req.query.serverId : null;
-  const reactions = getCustomReactions(ctx.db, serverId);
+  if (serverId && req.user!.globalRole !== 'admin') {
+    const memberServerIds = getUserMemberServerIds(ctx.db, req.user!.id);
+    if (!memberServerIds.has(serverId)) {
+      res.status(403).json({ error: 'Not authorized to view custom reactions for this server.' });
+      return;
+    }
+  }
+  const reactions = getAccessibleCustomReactionsForUser(
+    ctx.db,
+    req.user!.id,
+    req.user!.globalRole,
+    serverId
+  );
   res.json({ customReactions: reactions });
 });
 
@@ -1746,13 +1806,36 @@ app.post('/api/custom-reactions', requireAuth, (req: AuthedRequest, res) => {
       return;
     }
 
-    // Permission check if scoped to a server
-    if (serverIdRaw) {
-      const perm = getMemberPermissionContext(serverIdRaw, req.user!);
+    // Permission check: global reactions are admin-only; server reactions require manageCustomReactions
+    if (!serverIdRaw) {
       if (
-        !perm.isMember ||
-        !hasPermission(req.user!.globalRole, perm.isOwner, perm.rolePermissions, 'manageCustomReactions')
+        !canUserUploadCustomReaction({
+          targetServerId: null,
+          userGlobalRole: req.user!.globalRole,
+          isServerMember: false,
+          isServerOwner: false,
+          hasManageCustomReactions: false,
+        })
       ) {
+        cleanupFile();
+        res.status(403).json({ error: 'Only administrators can upload global custom reactions.' });
+        return;
+      }
+    } else {
+      const perm = getMemberPermissionContext(serverIdRaw, req.user!);
+      const allowedUpload = canUserUploadCustomReaction({
+        targetServerId: serverIdRaw,
+        userGlobalRole: req.user!.globalRole,
+        isServerMember: perm.isMember,
+        isServerOwner: perm.isOwner,
+        hasManageCustomReactions: hasPermission(
+          req.user!.globalRole,
+          perm.isOwner,
+          perm.rolePermissions,
+          'manageCustomReactions'
+        ),
+      });
+      if (!allowedUpload) {
         cleanupFile();
         res.status(403).json({ error: 'Missing permission: manageCustomReactions.' });
         return;
@@ -1806,7 +1889,10 @@ app.post('/api/custom-reactions', requireAuth, (req: AuthedRequest, res) => {
       createdAt,
     };
 
-    broadcastEvent({ type: 'custom-reaction:created', customReaction: createdReaction });
+    const reactionAudience = serverIdRaw
+      ? getServerAudienceUserIds(ctx.db, serverIdRaw)
+      : undefined;
+    broadcastEvent({ type: 'custom-reaction:created', customReaction: createdReaction }, reactionAudience);
     res.status(201).json({ customReaction: createdReaction });
   });
 
@@ -1816,11 +1902,31 @@ app.post('/api/custom-reactions', requireAuth, (req: AuthedRequest, res) => {
 app.get('/api/custom-reactions/:reactionId/media', requireAuth, async (req: AuthedRequest, res) => {
   const reactionId = String(req.params.reactionId);
   const row = ctx.db.prepare('SELECT * FROM custom_reactions WHERE id = ?').get(reactionId) as
-    | { mime_type: string; stored_filename: string; compressed_size: number; original_size: number }
+    | {
+        server_id: string | null;
+        mime_type: string;
+        stored_filename: string;
+        compressed_size: number;
+        original_size: number;
+      }
     | undefined;
 
   if (!row) {
     res.status(404).json({ error: 'Custom reaction not found.' });
+    return;
+  }
+
+  const reactionServerId = row.server_id ? String(row.server_id) : null;
+  const memberServerIds = getUserMemberServerIds(ctx.db, req.user!.id);
+  const canViewMedia =
+    canUserAccessCustomReaction({
+      reactionServerId,
+      userGlobalRole: req.user!.globalRole,
+      memberServerIds,
+    }) || isCustomReactionUsedInUserDm(ctx.db, reactionId, req.user!.id);
+
+  if (!canViewMedia) {
+    res.status(403).json({ error: 'Not authorized to access this custom reaction media.' });
     return;
   }
 
@@ -1897,13 +2003,17 @@ app.delete('/api/custom-reactions/:reactionId', requireAuth, (req: AuthedRequest
 
   ctx.db.prepare('DELETE FROM message_reactions WHERE emoji = ?').run(`custom:${reactionId}`);
   ctx.db.prepare('DELETE FROM dm_reactions WHERE emoji = ?').run(`custom:${reactionId}`);
+  ctx.db.prepare('DELETE FROM forum_post_reactions WHERE emoji = ?').run(`custom:${reactionId}`);
   ctx.db.prepare('DELETE FROM custom_reactions WHERE id = ?').run(reactionId);
 
   if (row.server_id) {
     recordAuditLog(ctx.db, row.server_id, req.user!.id, 'custom_reaction.deleted', `Removed custom reaction :${row.name}:`);
   }
 
-  broadcastEvent({ type: 'custom-reaction:deleted', reactionId });
+  const deleteAudience = row.server_id
+    ? getServerAudienceUserIds(ctx.db, row.server_id)
+    : undefined;
+  broadcastEvent({ type: 'custom-reaction:deleted', reactionId }, deleteAudience);
   res.json({ ok: true });
 });
 
@@ -2521,6 +2631,11 @@ app.post('/api/dm-messages/:messageId/reactions', requireAuth, (req: AuthedReque
       .prepare('DELETE FROM dm_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
       .run(messageId, req.user!.id, emojiCheck.clean);
   } else {
+    const accessCheck = validateCustomReactionUsageForUser(req.user!, emojiCheck.clean, 'dm', null);
+    if (!accessCheck.allowed) {
+      res.status(accessCheck.status).json({ error: accessCheck.error });
+      return;
+    }
     ctx.db
       .prepare('INSERT INTO dm_reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)')
       .run(messageId, req.user!.id, emojiCheck.clean, Date.now());
@@ -4684,6 +4799,16 @@ app.post('/api/messages/:messageId/reactions', requireAuth, (req: AuthedRequest,
       .prepare('DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?')
       .run(messageId, req.user!.id, emojiCheck.clean);
   } else {
+    const accessCheck = validateCustomReactionUsageForUser(
+      req.user!,
+      emojiCheck.clean,
+      'channel',
+      msg.server_id
+    );
+    if (!accessCheck.allowed) {
+      res.status(accessCheck.status).json({ error: accessCheck.error });
+      return;
+    }
     ctx.db
       .prepare(
         'INSERT INTO message_reactions (message_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)'
@@ -5858,6 +5983,16 @@ app.post('/api/forum-posts/:postId/reactions', requireAuth, (req: AuthedRequest,
       .prepare('DELETE FROM forum_post_reactions WHERE post_id = ? AND user_id = ? AND emoji = ?')
       .run(postId, req.user!.id, emojiCheck.clean);
   } else {
+    const accessCheck = validateCustomReactionUsageForUser(
+      req.user!,
+      emojiCheck.clean,
+      'forum',
+      post.server_id
+    );
+    if (!accessCheck.allowed) {
+      res.status(accessCheck.status).json({ error: accessCheck.error });
+      return;
+    }
     ctx.db
       .prepare(
         'INSERT INTO forum_post_reactions (post_id, user_id, emoji, created_at) VALUES (?, ?, ?, ?)'

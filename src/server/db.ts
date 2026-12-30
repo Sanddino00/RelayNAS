@@ -2090,6 +2090,64 @@ export function deleteDmThreadAndAttachments(
 // Custom Reactions & Audit Logs
 // ============================================================================
 
+export function getUserMemberServerIds(db: DatabaseSync, userId: string): Set<string> {
+  const rows = db
+    .prepare(
+      `SELECT server_id AS sid FROM server_members WHERE user_id = ?
+       UNION
+       SELECT id AS sid FROM servers WHERE owner_id = ?`
+    )
+    .all(userId, userId) as Array<{ sid: string }>;
+  return new Set(rows.map((r) => String(r.sid)));
+}
+
+export function getServerAudienceUserIds(db: DatabaseSync, serverId: string): Set<string> {
+  const rows = db
+    .prepare(
+      `SELECT user_id AS uid FROM server_members WHERE server_id = ?
+       UNION
+       SELECT owner_id AS uid FROM servers WHERE id = ?
+       UNION
+       SELECT id AS uid FROM users WHERE global_role = 'admin'`
+    )
+    .all(serverId, serverId) as Array<{ uid: string }>;
+  return new Set(rows.map((r) => String(r.uid)));
+}
+
+export function isCustomReactionUsedInUserDm(
+  db: DatabaseSync,
+  reactionId: string,
+  userId: string
+): boolean {
+  const row = db
+    .prepare(
+      `SELECT 1 AS found
+       FROM dm_reactions dr
+       INNER JOIN dm_messages dm ON dm.id = dr.message_id
+       INNER JOIN dm_threads dt ON dt.id = dm.thread_id
+       WHERE dr.emoji = ?
+         AND (dt.user_a_id = ? OR dt.user_b_id = ?)
+       LIMIT 1`
+    )
+    .get(`custom:${reactionId}`, userId, userId);
+  return Boolean(row);
+}
+
+function mapCustomReactionRow(r: Record<string, unknown>): CustomReaction {
+  return {
+    id: String(r.id),
+    serverId: r.server_id ? String(r.server_id) : null,
+    name: String(r.name),
+    uploaderId: String(r.uploader_id),
+    mimeType: String(r.mime_type),
+    mediaKind: r.media_kind as 'image' | 'gif' | 'video',
+    originalSize: Number(r.original_size),
+    compressedSize: Number(r.compressed_size),
+    compressionRatio: Number(r.compression_ratio),
+    createdAt: Number(r.created_at),
+  };
+}
+
 export function getCustomReactions(db: DatabaseSync, serverId?: string | null): CustomReaction[] {
   const rows = (
     serverId
@@ -2103,18 +2161,35 @@ export function getCustomReactions(db: DatabaseSync, serverId?: string | null): 
       : db.prepare('SELECT * FROM custom_reactions ORDER BY created_at DESC').all()
   ) as Record<string, unknown>[];
 
-  return rows.map((r) => ({
-    id: String(r.id),
-    serverId: r.server_id ? String(r.server_id) : null,
-    name: String(r.name),
-    uploaderId: String(r.uploader_id),
-    mimeType: String(r.mime_type),
-    mediaKind: r.media_kind as 'image' | 'gif' | 'video',
-    originalSize: Number(r.original_size),
-    compressedSize: Number(r.compressed_size),
-    compressionRatio: Number(r.compression_ratio),
-    createdAt: Number(r.created_at),
-  }));
+  return rows.map(mapCustomReactionRow);
+}
+
+export function getAccessibleCustomReactionsForUser(
+  db: DatabaseSync,
+  userId: string,
+  globalRole: GlobalRole,
+  serverId?: string | null
+): CustomReaction[] {
+  if (globalRole === 'admin') {
+    return getCustomReactions(db, serverId);
+  }
+  if (serverId) {
+    return getCustomReactions(db, serverId);
+  }
+  const rows = db
+    .prepare(
+      `SELECT cr.* FROM custom_reactions cr
+       WHERE cr.server_id IS NULL
+          OR cr.server_id IN (
+            SELECT server_id FROM server_members WHERE user_id = ?
+            UNION
+            SELECT id FROM servers WHERE owner_id = ?
+          )
+       ORDER BY cr.created_at DESC`
+    )
+    .all(userId, userId) as Record<string, unknown>[];
+
+  return rows.map(mapCustomReactionRow);
 }
 
 export function recordAuditLog(
