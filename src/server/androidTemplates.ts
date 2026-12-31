@@ -1,7 +1,7 @@
 import { generateRelayNasIconPng } from './desktopIcon';
 import { normalizeDesktopServerUrl } from './desktopTemplates';
 
-export const ANDROID_APP_VERSION = '2.5.8';
+export const ANDROID_APP_VERSION = '2.5.9';
 export const ANDROID_PACKAGE_ID = 'com.relaynas.app';
 
 export interface AndroidBundleFile {
