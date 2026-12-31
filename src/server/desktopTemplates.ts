@@ -1,6 +1,6 @@
 import { generateRelayNasIco, generateRelayNasIconPng, RELAYNAS_ICON_SVG } from './desktopIcon';
 
-export const DESKTOP_SHELL_VERSION = '2.5.5';
+export const DESKTOP_SHELL_VERSION = '2.5.6';
 
 export type DesktopEngine = 'rust' | 'ready' | 'electron' | 'tauri';
 export type DesktopPlatform = 'windows' | 'macos' | 'linux';
