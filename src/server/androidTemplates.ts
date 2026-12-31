@@ -273,6 +273,7 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.AlertDialog
 import android.app.DownloadManager
+import android.content.ClipData
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -338,9 +339,33 @@ class MainActivity : ComponentActivity() {
 
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
     private var pendingWebPermissionRequest: PermissionRequest? = null
+    private var pendingInstallApkFile: File? = null
     private var lastBackPressMs: Long = 0L
-    private var lastUpdateExpectedSha: String? = null
+    @Volatile private var lastUpdateExpectedSha: String? = null
+    @Volatile private var lastUpdateDirectGithubUrl: String? = null
+    @Volatile private var lastUpdateVersion: String? = null
+    @Volatile private var lastUpdateReleaseUrl: String? = null
+    @Volatile private var lastUpdateEventJson: String? = null
+    @Volatile private var hasCheckedUpdatesForCurrentLoad: Boolean = false
     private val ioExecutor = Executors.newSingleThreadExecutor()
+
+    private val unknownSourcesLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        val apkFile = pendingInstallApkFile
+        pendingInstallApkFile = null
+        if (apkFile == null || !apkFile.exists()) return@registerForActivityResult
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O || packageManager.canRequestPackageInstalls()) {
+            triggerApkInstall(apkFile)
+        } else {
+            emitUpdateStatus(
+                state = "available",
+                message = "Allow installing apps from RelayNAS in Android Settings, then tap Download & Install APK again.",
+                version = lastUpdateVersion,
+                releaseUrl = lastUpdateReleaseUrl
+            )
+        }
+    }
 
     private val fileChooserLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -555,6 +580,16 @@ class MainActivity : ComponentActivity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 injectAndroidHostInfo(view)
+                val cachedEvent = lastUpdateEventJson
+                if (!cachedEvent.isNullOrBlank()) {
+                    replayAndroidEventJson(view, cachedEvent)
+                }
+                if (!hasCheckedUpdatesForCurrentLoad && url != null &&
+                    (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true))
+                ) {
+                    hasCheckedUpdatesForCurrentLoad = true
+                    checkForUpdatesAsync(silentWhenUpToDate = true)
+                }
             }
 
             override fun onReceivedError(
@@ -669,28 +704,51 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun replayAndroidEventJson(view: WebView?, json: String) {
+        val js = """
+            (function() {
+              var detail = $json;
+              window.__RELAYNAS_ANDROID_LAST_EVENT__ = detail;
+              if (typeof window.__relayNasAndroidEvent === 'function') {
+                window.__relayNasAndroidEvent(detail);
+              }
+              window.dispatchEvent(new CustomEvent('relaynas:android', { detail: detail }));
+            })();
+        """.trimIndent()
+        view?.evaluateJavascript(js, null)
+    }
+
     private fun dispatchAndroidEvent(payload: JSONObject) {
         val json = payload.toString()
-        runOnUiThread {
-            val js = """
-                (function() {
-                  var detail = $json;
-                  if (typeof window.__relayNasAndroidEvent === 'function') {
-                    window.__relayNasAndroidEvent(detail);
-                  }
-                  window.dispatchEvent(new CustomEvent('relaynas:android', { detail: detail }));
-                })();
-            """.trimIndent()
-            webView.evaluateJavascript(js, null)
+        if (payload.optString("type") == "update_status") {
+            lastUpdateEventJson = json
         }
+        runOnUiThread {
+            replayAndroidEventJson(webView, json)
+        }
+    }
+
+    private fun emitUpdateStatus(
+        state: String,
+        message: String,
+        version: String? = null,
+        releaseUrl: String? = null
+    ) {
+        dispatchAndroidEvent(JSONObject().apply {
+            put("type", "update_status")
+            put("state", state)
+            put("message", message)
+            if (!version.isNullOrBlank()) put("version", version)
+            if (!releaseUrl.isNullOrBlank()) put("releaseUrl", releaseUrl)
+        })
     }
 
     private fun loadRelayNasUrl(url: String) {
         setupContainer.visibility = View.GONE
         errorContainer.visibility = View.GONE
         webView.visibility = View.VISIBLE
+        hasCheckedUpdatesForCurrentLoad = false
         webView.loadUrl(url)
-        checkForUpdatesAsync(silentWhenUpToDate = true)
     }
 
     private fun showSetupScreen(prefillUrl: String) {
@@ -919,119 +977,294 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun checkForUpdatesAsync(silentWhenUpToDate: Boolean) {
+    private fun isAllowedGithubApkUrl(rawUrl: String?): Boolean {
+        if (rawUrl.isNullOrBlank()) return false
+        return try {
+            val parsed = Uri.parse(rawUrl.trim())
+            val scheme = parsed.scheme?.lowercase()
+            val host = parsed.host?.lowercase() ?: ""
+            scheme == "https" && (
+                host == "github.com" ||
+                    host == "objects.githubusercontent.com" ||
+                    host == "release-assets.githubusercontent.com" ||
+                    host == "github-releases.githubusercontent.com"
+                )
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun openConnectionFollowingRedirects(
+        initialUrl: String,
+        connectTimeoutMs: Int,
+        readTimeoutMs: Int,
+        attachServerCookies: Boolean
+    ): HttpURLConnection {
+        val serverHost = try {
+            Uri.parse(getActiveServerUrl()).host?.lowercase()
+        } catch (_: Exception) {
+            null
+        }
+        var currentUrl = initialUrl
+        var redirects = 0
+        while (redirects < 5) {
+            val parsed = URL(currentUrl)
+            val protocol = parsed.protocol.lowercase()
+            if (protocol != "http" && protocol != "https") {
+                throw IllegalArgumentException("Unsupported URL scheme: $protocol")
+            }
+            val conn = (parsed.openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                instanceFollowRedirects = false
+                connectTimeout = connectTimeoutMs
+                readTimeout = readTimeoutMs
+                setRequestProperty("User-Agent", "RelayNAS-Android/$APP_VERSION")
+                if (attachServerCookies && !serverHost.isNullOrBlank() &&
+                    parsed.host.equals(serverHost, ignoreCase = true)
+                ) {
+                    val cookies = CookieManager.getInstance().getCookie(currentUrl)
+                    if (!cookies.isNullOrBlank()) {
+                        setRequestProperty("Cookie", cookies)
+                    }
+                }
+            }
+            val status = conn.responseCode
+            if (status in listOf(301, 302, 303, 307, 308)) {
+                val location = conn.getHeaderField("Location")
+                conn.disconnect()
+                if (location.isNullOrBlank()) {
+                    throw IllegalStateException("Redirect response missing Location header (HTTP $status).")
+                }
+                val nextUrl = URL(parsed, location)
+                val nextProtocol = nextUrl.protocol.lowercase()
+                if (nextProtocol != "http" && nextProtocol != "https") {
+                    throw IllegalArgumentException("Blocked redirect to unsupported scheme: $nextProtocol")
+                }
+                if (protocol == "https" && nextProtocol == "http") {
+                    throw SecurityException("Blocked insecure HTTPS-to-HTTP redirect.")
+                }
+                currentUrl = nextUrl.toString()
+                redirects += 1
+                continue
+            }
+            return conn
+        }
+        throw IllegalStateException("Too many redirects while contacting update server.")
+    }
+
+    private fun readErrorSnippet(conn: HttpURLConnection): String? {
+        return try {
+            val errText = conn.errorStream?.bufferedReader()?.use { it.readText() }?.trim()
+            if (errText.isNullOrBlank()) return null
+            if (errText.startsWith("{")) {
+                JSONObject(errText).optString("error").takeIf { it.isNotBlank() }
+            } else {
+                errText.take(160)
+            }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun isValidApkArchive(file: File): Boolean {
+        if (!file.exists() || file.length() < 1024L) return false
+        return try {
+            val header = ByteArray(4)
+            file.inputStream().use { input ->
+                if (input.read(header) < 4) return false
+            }
+            header[0] == 0x50.toByte() &&
+                header[1] == 0x4B.toByte() &&
+                header[2] == 0x03.toByte() &&
+                header[3] == 0x04.toByte()
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun fetchLatestManifestSync(forceRefresh: Boolean): JSONObject {
         val baseUrl = getActiveServerUrl().trimEnd('/')
+        val forceSuffix = if (forceRefresh) "&force=1" else ""
+        val conn = openConnectionFollowingRedirects(
+            initialUrl = "$baseUrl/api/android/update-manifest?currentVersion=$APP_VERSION$forceSuffix",
+            connectTimeoutMs = 12_000,
+            readTimeoutMs = 12_000,
+            attachServerCookies = true
+        )
+        try {
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                val detail = readErrorSnippet(conn)
+                throw IllegalStateException(
+                    if (!detail.isNullOrBlank()) "HTTP $status: $detail"
+                    else "HTTP $status"
+                )
+            }
+            val body = conn.inputStream.bufferedReader().use { it.readText() }
+            return JSONObject(body)
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun checkForUpdatesAsync(silentWhenUpToDate: Boolean) {
+        if (!silentWhenUpToDate) {
+            emitUpdateStatus(
+                state = "checking",
+                message = "Checking for RelayNAS Android updates..."
+            )
+        }
         ioExecutor.execute {
             try {
-                val manifestUrl = URL("$baseUrl/api/android/update-manifest?currentVersion=$APP_VERSION")
-                val conn = (manifestUrl.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 10_000
-                    readTimeout = 10_000
-                    setRequestProperty("User-Agent", "RelayNAS-Android/$APP_VERSION")
-                }
-                if (conn.responseCode !in 200..299) {
-                    if (!silentWhenUpToDate) {
-                        dispatchAndroidEvent(JSONObject().apply {
-                            put("type", "update_status")
-                            put("state", "error")
-                            put("message", "Unable to check for Android updates (HTTP \${conn.responseCode}).")
-                        })
-                    }
-                    return@execute
-                }
-                val body = conn.inputStream.bufferedReader().use { it.readText() }
-                val json = JSONObject(body)
+                val json = fetchLatestManifestSync(forceRefresh = !silentWhenUpToDate)
                 val updateAvailable = json.optBoolean("updateAvailable", false)
                 val hasApk = json.optBoolean("hasPrebuiltApk", false)
                 val latestVersion = json.optString("latestVersion", APP_VERSION)
                 val releaseUrl = json.optString("releaseUrl", "")
+                val directGithubUrl = json.optString("directGithubUrl", "")
                 val sha256 = json.optString("sha256", "")
                 lastUpdateExpectedSha = if (sha256.length == 64) sha256.lowercase() else null
+                lastUpdateDirectGithubUrl = if (isAllowedGithubApkUrl(directGithubUrl)) directGithubUrl else null
+                lastUpdateVersion = latestVersion
+                lastUpdateReleaseUrl = releaseUrl.takeIf { it.isNotBlank() }
 
                 if (updateAvailable && hasApk) {
-                    dispatchAndroidEvent(JSONObject().apply {
-                        put("type", "update_status")
-                        put("state", "available")
-                        put("version", latestVersion)
-                        put("releaseUrl", releaseUrl)
-                        put("message", "RelayNAS Android v$latestVersion is ready to install.")
-                    })
+                    emitUpdateStatus(
+                        state = "available",
+                        version = latestVersion,
+                        releaseUrl = releaseUrl,
+                        message = "RelayNAS Android v$latestVersion is ready to install."
+                    )
                 } else if (!silentWhenUpToDate) {
-                    dispatchAndroidEvent(JSONObject().apply {
-                        put("type", "update_status")
-                        put("state", "up_to_date")
-                        put("version", latestVersion)
-                        put("message", "RelayNAS Android v$APP_VERSION is up to date.")
-                    })
+                    emitUpdateStatus(
+                        state = "up_to_date",
+                        version = latestVersion,
+                        releaseUrl = releaseUrl,
+                        message = "RelayNAS Android v$APP_VERSION is up to date."
+                    )
                 }
             } catch (e: Exception) {
                 if (!silentWhenUpToDate) {
-                    dispatchAndroidEvent(JSONObject().apply {
-                        put("type", "update_status")
-                        put("state", "error")
-                        put("message", "Update check failed: \${e.message ?: "network error"}")
-                    })
+                    emitUpdateStatus(
+                        state = "error",
+                        version = lastUpdateVersion,
+                        releaseUrl = lastUpdateReleaseUrl,
+                        message = "Update check failed: \${e.message ?: "network error"}"
+                    )
                 }
             }
         }
     }
 
+    private fun downloadApkFromUrl(
+        targetUrl: String,
+        apkFile: File,
+        attachServerCookies: Boolean
+    ): Pair<String, String?> {
+        val conn = openConnectionFollowingRedirects(
+            initialUrl = targetUrl,
+            connectTimeoutMs = 15_000,
+            readTimeoutMs = 90_000,
+            attachServerCookies = attachServerCookies
+        )
+        try {
+            val status = conn.responseCode
+            if (status !in 200..299) {
+                val detail = readErrorSnippet(conn)
+                throw IllegalStateException(
+                    if (!detail.isNullOrBlank()) "HTTP $status: $detail"
+                    else "HTTP $status"
+                )
+            }
+            val headerSha = conn.getHeaderField("X-RelayNAS-SHA256")?.trim()?.lowercase()
+            val tmpFile = File(apkFile.parentFile, "RelayNAS-Android.apk.tmp")
+            val digest = MessageDigest.getInstance("SHA-256")
+            conn.inputStream.use { input ->
+                FileOutputStream(tmpFile).use { output ->
+                    val buffer = ByteArray(16 * 1024)
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                    }
+                }
+            }
+            if (!isValidApkArchive(tmpFile)) {
+                tmpFile.delete()
+                throw IllegalStateException("Downloaded file is not a valid Android APK archive.")
+            }
+            if (apkFile.exists()) apkFile.delete()
+            if (!tmpFile.renameTo(apkFile)) {
+                tmpFile.copyTo(apkFile, overwrite = true)
+                tmpFile.delete()
+            }
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            return Pair(actualSha, headerSha?.takeIf { it.length == 64 })
+        } finally {
+            conn.disconnect()
+        }
+    }
+
     private fun downloadAndInstallUpdateAsync() {
         val baseUrl = getActiveServerUrl().trimEnd('/')
-        dispatchAndroidEvent(JSONObject().apply {
-            put("type", "update_status")
-            put("state", "downloading")
-            put("message", "Downloading RelayNAS Android APK update...")
-        })
+        emitUpdateStatus(
+            state = "downloading",
+            version = lastUpdateVersion,
+            releaseUrl = lastUpdateReleaseUrl,
+            message = "Downloading RelayNAS Android APK update..."
+        )
 
         ioExecutor.execute {
             try {
-                val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
-                val apkFile = File(updatesDir, "RelayNAS-Android.apk")
-                val downloadUrl = URL("$baseUrl/api/android/download-release")
-                val conn = (downloadUrl.openConnection() as HttpURLConnection).apply {
-                    requestMethod = "GET"
-                    connectTimeout = 15_000
-                    readTimeout = 60_000
-                    setRequestProperty("User-Agent", "RelayNAS-Android/$APP_VERSION")
-                }
-                if (conn.responseCode !in 200..299) {
-                    dispatchAndroidEvent(JSONObject().apply {
-                        put("type", "update_status")
-                        put("state", "error")
-                        put("message", "Failed to download APK (HTTP \${conn.responseCode}).")
-                    })
-                    return@execute
-                }
-                val headerSha = conn.getHeaderField("X-RelayNAS-SHA256")?.trim()?.lowercase()
-                val expectedSha = if (!headerSha.isNullOrBlank() && headerSha.length == 64) {
-                    headerSha
-                } else {
-                    lastUpdateExpectedSha
-                }
-
-                val digest = MessageDigest.getInstance("SHA-256")
-                conn.inputStream.use { input ->
-                    FileOutputStream(apkFile).use { output ->
-                        val buffer = ByteArray(16 * 1024)
-                        while (true) {
-                            val read = input.read(buffer)
-                            if (read <= 0) break
-                            output.write(buffer, 0, read)
-                            digest.update(buffer, 0, read)
-                        }
+                // Refresh manifest metadata first if we don't have the expected checksum yet
+                if (lastUpdateExpectedSha.isNullOrBlank() || lastUpdateDirectGithubUrl.isNullOrBlank()) {
+                    try {
+                        val manifest = fetchLatestManifestSync(forceRefresh = false)
+                        val sha = manifest.optString("sha256", "")
+                        if (sha.length == 64) lastUpdateExpectedSha = sha.lowercase()
+                        val direct = manifest.optString("directGithubUrl", "")
+                        if (isAllowedGithubApkUrl(direct)) lastUpdateDirectGithubUrl = direct
+                        val latestVer = manifest.optString("latestVersion", "")
+                        if (latestVer.isNotBlank()) lastUpdateVersion = latestVer
+                        val relUrl = manifest.optString("releaseUrl", "")
+                        if (relUrl.isNotBlank()) lastUpdateReleaseUrl = relUrl
+                    } catch (_: Exception) {
+                        // Continue and try direct server proxy download
                     }
                 }
 
-                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+                val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+                val apkFile = File(updatesDir, "RelayNAS-Android.apk")
+
+                val (actualSha, headerSha) = try {
+                    downloadApkFromUrl(
+                        targetUrl = "$baseUrl/api/android/download-release",
+                        apkFile = apkFile,
+                        attachServerCookies = true
+                    )
+                } catch (serverErr: Exception) {
+                    val fallbackGithubUrl = lastUpdateDirectGithubUrl
+                    if (isAllowedGithubApkUrl(fallbackGithubUrl)) {
+                        downloadApkFromUrl(
+                            targetUrl = fallbackGithubUrl!!,
+                            apkFile = apkFile,
+                            attachServerCookies = false
+                        )
+                    } else {
+                        throw serverErr
+                    }
+                }
+
+                val expectedSha = headerSha ?: lastUpdateExpectedSha
                 if (!expectedSha.isNullOrBlank() && actualSha != expectedSha) {
                     apkFile.delete()
-                    dispatchAndroidEvent(JSONObject().apply {
-                        put("type", "update_status")
-                        put("state", "error")
-                        put("message", "APK integrity check failed (SHA-256 mismatch).")
-                    })
+                    emitUpdateStatus(
+                        state = "error",
+                        version = lastUpdateVersion,
+                        releaseUrl = lastUpdateReleaseUrl,
+                        message = "APK integrity check failed (SHA-256 mismatch)."
+                    )
                     return@execute
                 }
 
@@ -1039,43 +1272,92 @@ class MainActivity : ComponentActivity() {
                     triggerApkInstall(apkFile)
                 }
             } catch (e: Exception) {
-                dispatchAndroidEvent(JSONObject().apply {
-                    put("type", "update_status")
-                    put("state", "error")
-                    put("message", "APK download failed: \${e.message ?: "unknown error"}")
-                })
+                emitUpdateStatus(
+                    state = "error",
+                    version = lastUpdateVersion,
+                    releaseUrl = lastUpdateReleaseUrl,
+                    message = "APK download failed: \${e.message ?: "unknown error"}"
+                )
             }
         }
     }
 
     private fun triggerApkInstall(apkFile: File) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
-            Toast.makeText(
-                this,
-                "Allow installing updates from RelayNAS, then tap Update again.",
-                Toast.LENGTH_LONG
-            ).show()
-            val settingsIntent = Intent(
-                Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                Uri.parse("package:$packageName")
+        if (!isValidApkArchive(apkFile)) {
+            emitUpdateStatus(
+                state = "error",
+                version = lastUpdateVersion,
+                releaseUrl = lastUpdateReleaseUrl,
+                message = "Downloaded APK is invalid or missing. Tap Retry Update to download again."
             )
-            startActivity(settingsIntent)
             return
         }
 
-        val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
-        val installIntent = Intent(Intent.ACTION_VIEW).apply {
-            setDataAndType(apkUri, "application/vnd.android.package-archive")
-            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkFile = apkFile
+            emitUpdateStatus(
+                state = "available",
+                version = lastUpdateVersion,
+                releaseUrl = lastUpdateReleaseUrl,
+                message = "Enable 'Allow from this source' in Android Settings — installation will resume automatically when you return."
+            )
+            Toast.makeText(
+                this,
+                "Allow installing updates from RelayNAS, then press Back to continue installing.",
+                Toast.LENGTH_LONG
+            ).show()
+            try {
+                val settingsIntent = Intent(
+                    Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                    Uri.parse("package:$packageName")
+                )
+                unknownSourcesLauncher.launch(settingsIntent)
+            } catch (e: Exception) {
+                pendingInstallApkFile = null
+                emitUpdateStatus(
+                    state = "error",
+                    version = lastUpdateVersion,
+                    releaseUrl = lastUpdateReleaseUrl,
+                    message = "Could not open Unknown App Sources settings: \${e.message ?: "permission denied"}"
+                )
+            }
+            return
         }
-        startActivity(installIntent)
+
+        try {
+            val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                clipData = ClipData.newRawUri("RelayNAS-Android.apk", apkUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            emitUpdateStatus(
+                state = "available",
+                version = lastUpdateVersion,
+                releaseUrl = lastUpdateReleaseUrl,
+                message = "Android installer opened for v\${lastUpdateVersion ?: APP_VERSION}. If Android reports a package conflict, uninstall the old debug build once and install the release APK."
+            )
+            startActivity(installIntent)
+        } catch (e: Exception) {
+            emitUpdateStatus(
+                state = "error",
+                version = lastUpdateVersion,
+                releaseUrl = lastUpdateReleaseUrl,
+                message = "Could not launch Android package installer: \${e.message ?: "unknown error"}"
+            )
+        }
     }
 
     inner class RelayNasAndroidBridge {
         @JavascriptInterface
         fun getHostInfo(): String {
             return buildHostInfoJson().toString()
+        }
+
+        @JavascriptInterface
+        fun getLastUpdateEvent(): String {
+            return lastUpdateEventJson ?: ""
         }
 
         @JavascriptInterface

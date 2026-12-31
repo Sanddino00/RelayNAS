@@ -33,6 +33,15 @@ test('generateAndroidArchiveEntries creates a complete Kotlin/Gradle Android pro
   assert.ok(mainKt.includes('onPermissionRequest'));
   assert.ok(mainKt.includes('MessageDigest.getInstance("SHA-256")'));
   assert.ok(mainKt.includes('FileProvider.getUriForFile'));
+  assert.ok(mainKt.includes('unknownSourcesLauncher'));
+  assert.ok(mainKt.includes('pendingInstallApkFile'));
+  assert.ok(mainKt.includes('getLastUpdateEvent'));
+  assert.ok(mainKt.includes('openConnectionFollowingRedirects'));
+  assert.ok(mainKt.includes('isAllowedGithubApkUrl'));
+  assert.ok(mainKt.includes('isValidApkArchive'));
+  assert.ok(mainKt.includes('ClipData.newRawUri'));
+  assert.ok(mainKt.includes('&force=1'));
+  assert.ok(mainKt.includes('Blocked insecure HTTPS-to-HTTP redirect.'));
 
   const manifest = byPath.get('app/src/main/AndroidManifest.xml')?.data.toString('utf8');
   assert.ok(manifest, 'AndroidManifest.xml must exist');
@@ -67,3 +76,17 @@ test('generateAndroidBundleFiles rejects non-HTTP(S) URLs and marks PNG icons as
   assert.equal(pngFiles.length, 5);
   assert.ok(pngFiles.every((f) => f.isBinary === true));
 });
+
+test('MainActivity.kt updater waits for onPageFinished and replays buffered update events', () => {
+  const entries = generateAndroidArchiveEntries('https://chat.nas.example.com');
+  const mainKt = entries
+    .find((e) => e.path.endsWith('MainActivity.kt'))
+    ?.data.toString('utf8');
+  assert.ok(mainKt);
+  const loadFnStart = mainKt.indexOf('private fun loadRelayNasUrl');
+  const loadFnEnd = mainKt.indexOf('private fun showSetupScreen', loadFnStart);
+  const loadFnBody = mainKt.slice(loadFnStart, loadFnEnd);
+  assert.ok(!loadFnBody.includes('checkForUpdatesAsync'), 'loadRelayNasUrl must not race update check before onPageFinished');
+  assert.ok(mainKt.includes('window.__RELAYNAS_ANDROID_LAST_EVENT__ = detail;'));
+});
+

@@ -8,6 +8,7 @@ import {
 } from '../client/desktopBridge';
 import {
   getAndroidHostInfo,
+  getLastAndroidUpdateEvent,
   subscribeAndroidNativeEvents,
   triggerAndroidUpdateInstall,
 } from '../client/pwaInstall';
@@ -29,9 +30,24 @@ export function DesktopUpdateBanner() {
 
     const androidHost = getAndroidHostInfo();
     if (androidHost) {
+      let receivedNativeEvent = false;
+      const buffered = getLastAndroidUpdateEvent();
+      if (buffered && buffered.state !== 'checking' && buffered.state !== 'up_to_date') {
+        receivedNativeEvent = true;
+        setDismissed(false);
+        setBanner({
+          host: 'android',
+          state: buffered.state,
+          message: buffered.message,
+          version: buffered.version,
+          releaseUrl: buffered.releaseUrl,
+        });
+      }
+
       cleanups.push(
         subscribeAndroidNativeEvents((ev) => {
           if (ev.type === 'update_status') {
+            receivedNativeEvent = true;
             setDismissed(false);
             setBanner({
               host: 'android',
@@ -43,6 +59,42 @@ export function DesktopUpdateBanner() {
           }
         })
       );
+
+      // Fallback manifest check so already-installed APKs (e.g. v2.5.4–v2.5.6) whose native
+      // startup check raced ahead of WebView hydration still show the update banner immediately.
+      let cancelled = false;
+      cleanups.push(() => {
+        cancelled = true;
+      });
+      fetch(
+        `/api/android/update-manifest?currentVersion=${encodeURIComponent(androidHost.version)}`
+      )
+        .then((res) => (res.ok ? res.json() : null))
+        .then(
+          (
+            data: {
+              updateAvailable?: boolean;
+              hasPrebuiltApk?: boolean;
+              latestVersion?: string;
+              releaseUrl?: string;
+            } | null
+          ) => {
+            if (cancelled || receivedNativeEvent) return;
+            if (data?.updateAvailable && data.hasPrebuiltApk && data.latestVersion) {
+              setDismissed(false);
+              setBanner({
+                host: 'android',
+                state: 'available',
+                message: `RelayNAS Android v${data.latestVersion} is ready to install.`,
+                version: data.latestVersion,
+                releaseUrl: data.releaseUrl || null,
+              });
+            }
+          }
+        )
+        .catch(() => {
+          // ignore network errors during background update check
+        });
     }
 
     const hostInfo = getRustDesktopHostInfo();
@@ -101,6 +153,25 @@ export function DesktopUpdateBanner() {
       for (const fn of cleanups) fn();
     };
   }, []);
+
+  // Safety recovery: older Android APK builds did not clear the "downloading" state after
+  // opening Android's Unknown Sources settings or Package Installer sheet. Recover automatically
+  // so the user is never left stuck with a non-dismissible spinner.
+  useEffect(() => {
+    if (!banner || banner.host !== 'android' || banner.state !== 'downloading') return;
+    const timer = window.setTimeout(() => {
+      setBanner((prev) => {
+        if (!prev || prev.host !== 'android' || prev.state !== 'downloading') return prev;
+        return {
+          ...prev,
+          state: 'available',
+          message:
+            'If the Android installer did not open or reported a package conflict, allow installing from RelayNAS in Settings or download the APK directly.',
+        };
+      });
+    }, 25_000);
+    return () => window.clearTimeout(timer);
+  }, [banner]);
 
   if (!banner || dismissed) return null;
   if (banner.state === 'checking') return null;
@@ -195,6 +266,14 @@ export function DesktopUpdateBanner() {
               >
                 Retry Update
               </button>
+            )}
+            {isAndroid && (
+              <a
+                href={manualDownloadHref}
+                className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-[#FECACA] font-medium text-[11px]"
+              >
+                Download APK
+              </a>
             )}
             {safeExternalReleaseUrl && (
               <a

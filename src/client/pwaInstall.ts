@@ -91,6 +91,7 @@ export interface AndroidNativeUpdateEvent {
 
 interface RelayNasAndroidBridgeApi {
   getHostInfo?: () => string;
+  getLastUpdateEvent?: () => string;
   openServerSettings?: () => void;
   checkForUpdates?: () => void;
   installUpdate?: () => void;
@@ -99,6 +100,7 @@ interface RelayNasAndroidBridgeApi {
 declare global {
   interface Window {
     __RELAYNAS_ANDROID__?: Partial<AndroidHostInfo>;
+    __RELAYNAS_ANDROID_LAST_EVENT__?: unknown;
     RelayNasAndroid?: RelayNasAndroidBridgeApi;
     __relayNasAndroidEvent?: (payload: unknown) => void;
   }
@@ -195,25 +197,54 @@ export function triggerAndroidUpdateInstall(): boolean {
   return false;
 }
 
+const VALID_ANDROID_UPDATE_STATES = new Set<AndroidNativeUpdateEvent['state']>([
+  'checking',
+  'available',
+  'up_to_date',
+  'downloading',
+  'error',
+]);
+
+export function parseAndroidUpdateEvent(payload: unknown): AndroidNativeUpdateEvent | null {
+  if (!payload || typeof payload !== 'object') return null;
+  const obj = payload as Record<string, unknown>;
+  if (obj.type !== 'update_status') return null;
+  const state = typeof obj.state === 'string' ? obj.state : '';
+  if (!VALID_ANDROID_UPDATE_STATES.has(state as AndroidNativeUpdateEvent['state'])) return null;
+  return {
+    type: 'update_status',
+    state: state as AndroidNativeUpdateEvent['state'],
+    message: typeof obj.message === 'string' ? obj.message : '',
+    version: typeof obj.version === 'string' ? obj.version : null,
+    releaseUrl: typeof obj.releaseUrl === 'string' ? obj.releaseUrl : null,
+  };
+}
+
+export function getLastAndroidUpdateEvent(): AndroidNativeUpdateEvent | null {
+  if (typeof window === 'undefined') return null;
+  const fromWindow = parseAndroidUpdateEvent(window.__RELAYNAS_ANDROID_LAST_EVENT__);
+  if (fromWindow) return fromWindow;
+  if (window.RelayNasAndroid?.getLastUpdateEvent) {
+    try {
+      const raw = window.RelayNasAndroid.getLastUpdateEvent();
+      if (raw) {
+        return parseAndroidUpdateEvent(JSON.parse(raw));
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
 export function subscribeAndroidNativeEvents(
   listener: (event: AndroidNativeUpdateEvent) => void
 ): () => void {
   if (typeof window === 'undefined') return () => {};
-  const validStates = new Set(['checking', 'available', 'up_to_date', 'downloading', 'error']);
 
   const handlePayload = (payload: unknown) => {
-    if (!payload || typeof payload !== 'object') return;
-    const obj = payload as Record<string, unknown>;
-    if (obj.type !== 'update_status') return;
-    const state = typeof obj.state === 'string' ? obj.state : '';
-    if (!validStates.has(state)) return;
-    listener({
-      type: 'update_status',
-      state: state as AndroidNativeUpdateEvent['state'],
-      message: typeof obj.message === 'string' ? obj.message : '',
-      version: typeof obj.version === 'string' ? obj.version : null,
-      releaseUrl: typeof obj.releaseUrl === 'string' ? obj.releaseUrl : null,
-    });
+    const parsed = parseAndroidUpdateEvent(payload);
+    if (parsed) listener(parsed);
   };
 
   const prev = window.__relayNasAndroidEvent;

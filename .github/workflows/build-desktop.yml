@@ -105,6 +105,12 @@ jobs:
       - name: Export Android project from server templates
         run: npx tsx scripts/export-android-src.ts android-dist https://chat.yourdomain.com
 
+      - name: Restore fallback Android debug keystore cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.android/debug.keystore
+          key: relaynas-android-debug-keystore-v1
+
       - name: Prepare APK signing keystore
         env:
           KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -120,7 +126,19 @@ jobs:
             echo "RELAYNAS_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
             echo "Using repository release signing keystore."
           else
-            echo "No custom ANDROID_KEYSTORE_BASE64 secret configured; Gradle will sign with Android debug key."
+            mkdir -p "$HOME/.android"
+            if [ ! -f "$HOME/.android/debug.keystore" ]; then
+              keytool -genkeypair -v \
+                -keystore "$HOME/.android/debug.keystore" \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=RelayNAS Debug,O=RelayNAS,C=US"
+            fi
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secrets are not configured. Using cached debug.keystore fallback (GitHub caches expire after 7 days of inactivity, which rotates the signing key and breaks in-place Android APK updates). Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Repo Secrets for permanent in-place updates."
           fi
 
       - name: Build Android APK
