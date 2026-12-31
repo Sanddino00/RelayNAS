@@ -105,11 +105,11 @@ jobs:
       - name: Export Android project from server templates
         run: npx tsx scripts/export-android-src.ts android-dist https://chat.yourdomain.com
 
-      - name: Restore fallback Android debug keystore cache
+      - name: Restore fallback Android signing cache
         uses: actions/cache@v4
         with:
-          path: ~/.android/debug.keystore
-          key: relaynas-android-debug-keystore-v1
+          path: ~/.relaynas-android
+          key: relaynas-android-signing-v2
 
       - name: Prepare APK signing keystore
         env:
@@ -126,29 +126,50 @@ jobs:
             echo "RELAYNAS_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
             echo "Using repository release signing keystore."
           else
-            mkdir -p "$HOME/.android"
-            if [ ! -f "$HOME/.android/debug.keystore" ]; then
-              keytool -genkeypair -v \
-                -keystore "$HOME/.android/debug.keystore" \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
+            mkdir -p "$HOME/.relaynas-android"
+            chmod 700 "$HOME/.relaynas-android"
+            KS_FILE="$HOME/.relaynas-android/fallback.jks"
+            PASS_FILE="$HOME/.relaynas-android/fallback.pass"
+            if [ ! -f "$KS_FILE" ] || [ ! -f "$PASS_FILE" ]; then
+              rm -f "$KS_FILE" "$PASS_FILE"
+              FALLBACK_PASS="$(openssl rand -hex 24)"
+              printf '%s' "$FALLBACK_PASS" > "$PASS_FILE"
+              chmod 600 "$PASS_FILE"
+              keytool -genkeypair -noprompt \
+                -keystore "$KS_FILE" \
+                -storetype PKCS12 \
+                -storepass "$FALLBACK_PASS" \
+                -alias relaynas \
+                -keypass "$FALLBACK_PASS" \
                 -keyalg RSA \
                 -keysize 2048 \
                 -validity 10000 \
-                -dname "CN=RelayNAS Debug,O=RelayNAS,C=US"
+                -dname "CN=RelayNAS CI,O=RelayNAS,C=US"
+              echo "Generated new cached fallback Android signing keystore."
+            else
+              echo "Restored cached fallback Android signing keystore."
             fi
-            echo "::warning::ANDROID_KEYSTORE_BASE64 secrets are not configured. Using cached debug.keystore fallback (GitHub caches expire after 7 days of inactivity, which rotates the signing key and breaks in-place Android APK updates). Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Repo Secrets for permanent in-place updates."
+            FALLBACK_PASS="$(cat "$PASS_FILE")"
+            echo "::add-mask::$FALLBACK_PASS"
+            echo "RELAYNAS_KEYSTORE_PATH=$KS_FILE" >> "$GITHUB_ENV"
+            echo "RELAYNAS_KEYSTORE_PASSWORD=$FALLBACK_PASS" >> "$GITHUB_ENV"
+            echo "RELAYNAS_KEY_ALIAS=relaynas" >> "$GITHUB_ENV"
+            echo "RELAYNAS_KEY_PASSWORD=$FALLBACK_PASS" >> "$GITHUB_ENV"
+            echo "::warning::ANDROID_KEYSTORE_BASE64 secrets are not configured. Using cached CI signing keystore (expires after 7 days of inactivity). Configure ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, and ANDROID_KEY_PASSWORD in GitHub Repo Secrets for permanent in-place Android updates."
           fi
 
       - name: Build Android APK
         working-directory: android-dist
         run: gradle assembleRelease --no-daemon
 
-      - name: Stage Android APK
+      - name: Stage & verify Android APK signature
         run: |
           mkdir -p staged-release
           cp android-dist/app/build/outputs/apk/release/app-release.apk staged-release/RelayNAS-Android.apk
+          APKSIGNER="$(ls -1 "${ANDROID_HOME:-/usr/local/lib/android/sdk}"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -n "$APKSIGNER" ]; then
+            "$APKSIGNER" verify --print-certs staged-release/RelayNAS-Android.apk
+          fi
 
       - name: Upload built Android APK artifact
         uses: actions/upload-artifact@v4

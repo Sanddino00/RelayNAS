@@ -1,7 +1,7 @@
 import { generateRelayNasIconPng } from './desktopIcon';
 import { normalizeDesktopServerUrl } from './desktopTemplates';
 
-export const ANDROID_APP_VERSION = '2.5.7';
+export const ANDROID_APP_VERSION = '2.5.8';
 export const ANDROID_PACKAGE_ID = 'com.relaynas.app';
 
 export interface AndroidBundleFile {
@@ -1330,7 +1330,17 @@ class MainActivity : ComponentActivity() {
                 setDataAndType(apkUri, "application/vnd.android.package-archive")
                 clipData = ClipData.newRawUri("RelayNAS-Android.apk", apkUri)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val resolvedInstallers = packageManager.queryIntentActivities(
+                installIntent,
+                PackageManager.MATCH_DEFAULT_ONLY
+            )
+            for (resolveInfo in resolvedInstallers) {
+                grantUriPermission(
+                    resolveInfo.activityInfo.packageName,
+                    apkUri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
             }
             emitUpdateStatus(
                 state = "available",
