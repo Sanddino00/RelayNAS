@@ -230,7 +230,7 @@ test('generateDesktopBundleFiles preserves hardened Electron and Tauri v2 source
 });
 
 test('Rust desktop app opens first-run setup when serverUrl is placeholder, missing, or deleted and updates allowed origin dynamically', () => {
-  assert.equal(DESKTOP_SHELL_VERSION, '2.5.6');
+  assert.equal(DESKTOP_SHELL_VERSION, '2.5.7');
 
   const rustPlaceholder = generateDesktopArchiveEntries('https://chat.yourdomain.com', 'rust', 'windows');
   const mainRsEntry = rustPlaceholder.find((e) => e.path === 'src/main.rs');

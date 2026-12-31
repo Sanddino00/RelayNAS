@@ -136,7 +136,7 @@ export function getAndroidHostInfo(): AndroidHostInfo | null {
   }
   if (!raw || typeof raw !== 'object') return null;
   return {
-    version: String(raw.version || '2.5.6'),
+    version: String(raw.version || '2.5.7'),
     versionCode: Number(raw.versionCode || 1),
     platform: 'android',
     autoUpdate: raw.autoUpdate !== false,

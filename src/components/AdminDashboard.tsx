@@ -2351,7 +2351,7 @@ export function AdminDashboard({
                       <div className="p-3.5 rounded-lg bg-[var(--rn-bg-main)] border border-[var(--rn-border)]">
                         <p className="text-[11px] text-[var(--rn-text-muted)]">Desktop App Shell</p>
                         <p className="mt-1 text-sm font-semibold font-mono text-[var(--rn-text-primary)]">
-                          v{updateStatus?.desktopShellVersion || '2.5.6'}
+                          v{updateStatus?.desktopShellVersion || '2.5.7'}
                         </p>
                         <p className="mt-0.5 text-[11px] text-[var(--rn-text-muted)] truncate">
                           {updateStatus?.latestDesktopRelease
