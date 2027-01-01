@@ -122,6 +122,7 @@ import {
   type MemorySnapshot,
 } from './src/server/memoryLimiter';
 import { validatePollInput } from './src/shared/chatEnhancements';
+import { extractInviteCode } from './src/shared/inviteLinks';
 import { formatRetentionLong, parseRetentionInput } from './src/shared/retentionPresets';
 import { VoiceStateManager } from './src/server/voiceState';
 import {
@@ -929,6 +930,7 @@ app.get('/api/auth/status', (_req, res) => {
   res.json({
     needsAdminSetup: !hasAnyAdmin(),
     adminPasscodeConfigured: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+    publicBaseUrl: ctx.config.cloudflareTunnelUrl || '',
   });
 });
 
@@ -3250,11 +3252,105 @@ app.delete('/api/servers/:serverId', requireAuth, (req: AuthedRequest, res) => {
   res.json({ ok: true, serverId });
 });
 
+app.get('/api/invites/:code', (req, res) => {
+  const cleanCode = extractInviteCode(String(req.params.code || ''));
+  if (!cleanCode) {
+    res.status(400).json({ error: 'Invalid invite link or code.' });
+    return;
+  }
+
+  const bearer = extractBearerToken(req);
+  const viewer = bearer ? lookupSessionUser(bearer) : null;
+
+  let targetServerId: string | null = null;
+  let isPermanent = false;
+  let usable = true;
+  let reason: string | null = null;
+  let expiresAt: number | null = null;
+  let maxUses: number | null = null;
+  let uses = 0;
+
+  const customInvite = ctx.db
+    .prepare('SELECT id, server_id, uses, max_uses, expires_at FROM server_invites WHERE UPPER(code) = ?')
+    .get(cleanCode) as
+    | { id: string; server_id: string; uses: number; max_uses: number | null; expires_at: number | null }
+    | undefined;
+
+  if (customInvite) {
+    uses = Number(customInvite.uses || 0);
+    maxUses = customInvite.max_uses !== null ? Number(customInvite.max_uses) : null;
+    expiresAt = customInvite.expires_at !== null ? Number(customInvite.expires_at) : null;
+    const status = evaluateInviteStatus({ uses, maxUses, expiresAt });
+    usable = status.usable;
+    reason = status.usable ? null : (status.reason ?? null);
+    targetServerId = customInvite.server_id;
+  } else {
+    const srv = ctx.db
+      .prepare('SELECT id FROM servers WHERE UPPER(invite_code) = ?')
+      .get(cleanCode) as { id: string } | undefined;
+    if (srv) {
+      targetServerId = srv.id;
+      isPermanent = true;
+    }
+  }
+
+  if (!targetServerId) {
+    res.status(404).json({ error: 'This invite link is invalid or has been revoked.' });
+    return;
+  }
+
+  const serverRow = ctx.db
+    .prepare('SELECT id, name, icon_text, icon_id, description FROM servers WHERE id = ?')
+    .get(targetServerId) as
+    | { id: string; name: string; icon_text: string; icon_id: string | null; description: string | null }
+    | undefined;
+
+  if (!serverRow) {
+    res.status(404).json({ error: 'This invite link is invalid or has been revoked.' });
+    return;
+  }
+
+  const countRow = ctx.db
+    .prepare('SELECT COUNT(*) as c FROM server_members WHERE server_id = ?')
+    .get(targetServerId) as { c: number } | undefined;
+
+  let alreadyMember = false;
+  if (viewer) {
+    const membership = ctx.db
+      .prepare('SELECT 1 FROM server_members WHERE server_id = ? AND user_id = ?')
+      .get(targetServerId, viewer.id);
+    alreadyMember = Boolean(membership);
+    if (usable && !alreadyMember && viewer.globalRole !== 'admin' && isUserBannedFromServer(ctx.db, targetServerId, viewer.id)) {
+      usable = false;
+      reason = 'You are banned from joining this server.';
+    }
+  }
+
+  res.json({
+    invite: {
+      code: cleanCode,
+      serverName: serverRow.name,
+      serverIconText: serverRow.icon_text || serverRow.name.slice(0, 2).toUpperCase(),
+      serverIconId: viewer ? serverRow.icon_id || null : null,
+      serverDescription: (serverRow.description || '').slice(0, 240),
+      memberCount: Number(countRow?.c || 0),
+      isPermanent,
+      usable,
+      reason,
+      expiresAt,
+      maxUses,
+      uses,
+      alreadyMember,
+      serverId: viewer ? serverRow.id : null,
+    },
+  });
+});
+
 app.post('/api/servers/join', requireAuth, (req: AuthedRequest, res) => {
   const { inviteCode } = req.body as { inviteCode?: string };
-  const cleanCode = (inviteCode || '').trim().toUpperCase();
+  const cleanCode = extractInviteCode(inviteCode || '');
   if (!cleanCode) {
-    res.status(400).json({ error: 'Invite code is required.' });
+    res.status(400).json({ error: 'A valid invite link or code is required.' });
     return;
   }
 

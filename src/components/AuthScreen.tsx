@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
-import { Lock, ShieldCheck, ArrowRight, Eye, EyeOff, RefreshCw } from 'lucide-react';
-import type { UserProfile } from '../shared/types';
+import { Lock, ShieldCheck, ArrowRight, Eye, EyeOff, RefreshCw, Users, AlertTriangle, X } from 'lucide-react';
+import type { InvitePreview, UserProfile } from '../shared/types';
 import { apiRequest } from '../client/api';
 import { generateIdentityKeyPair } from '../client/cryptoClient';
 
@@ -13,6 +13,9 @@ interface AuthScreenProps {
   needsAdminSetup: boolean;
   reauthNotice?: ReauthNotice | null;
   onDismissReauthNotice?: () => void;
+  pendingInvite?: InvitePreview | null;
+  pendingInviteError?: string | null;
+  onDismissPendingInvite?: () => void;
   onAuthenticated: (token: string, user: UserProfile, rememberMe: boolean) => void;
 }
 
@@ -20,6 +23,9 @@ export function AuthScreen({
   needsAdminSetup,
   reauthNotice = null,
   onDismissReauthNotice,
+  pendingInvite = null,
+  pendingInviteError = null,
+  onDismissPendingInvite,
   onAuthenticated,
 }: AuthScreenProps) {
   const [username, setUsername] = useState('');
@@ -174,6 +180,59 @@ export function AuthScreen({
               <p className="mt-1.5 text-sm text-[var(--rn-text-muted)]">
                 Enter your username or email to unlock your encrypted channels and private DMs.
               </p>
+            </div>
+          )}
+
+          {activeMode === 'login' && (pendingInvite || pendingInviteError) && (
+            <div
+              data-testid="auth-invite-preview"
+              className={`mt-5 rounded-xl border p-3.5 flex items-start gap-3 ${
+                pendingInvite && pendingInvite.usable
+                  ? 'bg-[var(--rn-accent)]/10 border-[var(--rn-accent)]/35'
+                  : 'bg-[#DC2626]/10 border-[#DC2626]/30'
+              }`}
+            >
+              {pendingInvite ? (
+                <div className="w-10 h-10 rounded-xl bg-[var(--rn-accent)]/20 border border-[var(--rn-accent)]/40 flex items-center justify-center text-sm font-bold text-[var(--rn-accent)] shrink-0">
+                  {pendingInvite.serverIconText}
+                </div>
+              ) : (
+                <AlertTriangle className="w-5 h-5 text-[#F87171] shrink-0 mt-0.5" />
+              )}
+              <div className="min-w-0 flex-1">
+                {pendingInvite ? (
+                  <>
+                    <p className="text-[11px] font-semibold uppercase tracking-wider text-[var(--rn-accent)]">
+                      Server Invite
+                    </p>
+                    <p className="text-sm font-semibold text-[var(--rn-text-primary)] truncate">
+                      {pendingInvite.serverName}
+                    </p>
+                    <p className="text-xs text-[var(--rn-text-muted)] mt-0.5 flex items-center gap-1.5">
+                      <Users className="w-3 h-3 shrink-0" />
+                      <span>
+                        {pendingInvite.memberCount}{' '}
+                        {pendingInvite.memberCount === 1 ? 'member' : 'members'} ·{' '}
+                        {pendingInvite.usable
+                          ? 'Sign in below to join'
+                          : pendingInvite.reason || 'Invite expired or unavailable'}
+                      </span>
+                    </p>
+                  </>
+                ) : (
+                  <p className="text-xs text-[#FCA5A5] leading-relaxed">{pendingInviteError}</p>
+                )}
+              </div>
+              {onDismissPendingInvite && (
+                <button
+                  type="button"
+                  onClick={onDismissPendingInvite}
+                  aria-label="Dismiss invite notice"
+                  className="p-1 rounded-md text-[var(--rn-text-muted)] hover:text-[var(--rn-text-primary)] shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
           )}
 

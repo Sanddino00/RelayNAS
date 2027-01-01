@@ -342,6 +342,23 @@ export interface ServerSummary {
   themeConfig?: ServerThemeConfig | null;
 }
 
+export interface InvitePreview {
+  code: string;
+  serverName: string;
+  serverIconText: string;
+  serverIconId: string | null;
+  serverDescription: string;
+  memberCount: number;
+  isPermanent: boolean;
+  usable: boolean;
+  reason: string | null;
+  expiresAt: number | null;
+  maxUses: number | null;
+  uses: number;
+  alreadyMember: boolean;
+  serverId: string | null;
+}
+
 export interface AttachmentMeta {
   id: string;
   channelId: string | null;

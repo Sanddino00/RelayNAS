@@ -53,6 +53,11 @@ import {
   getBackgroundMediaKind,
 } from '../shared/appearance';
 import {
+  buildInviteUrl,
+  extractInviteCode,
+  resolveInviteBaseUrl,
+} from '../shared/inviteLinks';
+import {
   apiRequest,
   deleteServerBackground,
   formatBytesClient,
@@ -516,13 +521,18 @@ export function JoinServerModal({ token, onClose, onJoined }: JoinServerModalPro
 
   async function handleJoin(e: React.FormEvent) {
     e.preventDefault();
+    const parsedCode = extractInviteCode(inviteCode);
+    if (!parsedCode) {
+      setError('Enter a valid invite link (e.g. https://chat.yourdomain.com/invite/CODE) or invite code.');
+      return;
+    }
     setJoining(true);
     setError(null);
     try {
       const res = await apiRequest<{ server: ServerSummary }>('/api/servers/join', {
         method: 'POST',
         token,
-        body: { inviteCode },
+        body: { inviteCode: parsedCode },
       });
       onJoined(res.server);
     } catch (err) {
@@ -532,6 +542,9 @@ export function JoinServerModal({ token, onClose, onJoined }: JoinServerModalPro
     }
   }
 
+  const parsedPreviewCode = extractInviteCode(inviteCode);
+  const looksLikeUrl = inviteCode.trim().includes('/') || inviteCode.trim().includes('?');
+
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
@@ -539,10 +552,10 @@ export function JoinServerModal({ token, onClose, onJoined }: JoinServerModalPro
       aria-modal="true"
       aria-labelledby="join-server-title"
     >
-      <div className="w-full max-w-sm rounded-xl bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] overflow-hidden">
+      <div className="w-full max-w-md rounded-xl bg-[var(--rn-bg-surface)] border border-[var(--rn-border)] overflow-hidden">
         <div className="flex items-center justify-between px-6 py-4 border-b border-[var(--rn-border)]">
           <h2 id="join-server-title" className="text-base font-semibold text-[var(--rn-text-primary)]">
-            Join Server with Invite Code
+            Join Server with Invite Link or Code
           </h2>
           <button
             type="button"
@@ -563,7 +576,7 @@ export function JoinServerModal({ token, onClose, onJoined }: JoinServerModalPro
 
           <div>
             <label htmlFor="join-code" className="block text-xs font-medium text-[var(--rn-text-secondary)] mb-1.5">
-              Server invite code
+              Invite link or code
             </label>
             <input
               id="join-code"
@@ -571,9 +584,17 @@ export function JoinServerModal({ token, onClose, onJoined }: JoinServerModalPro
               required
               value={inviteCode}
               onChange={(e) => setInviteCode(e.target.value)}
-              placeholder="NAS-CORE-8821"
-              className="w-full px-3.5 py-2 text-sm font-mono uppercase rounded-lg bg-[var(--rn-input-bg)] border border-[var(--rn-border)] text-[var(--rn-text-primary)] focus:outline-none focus:border-[var(--rn-accent)]"
+              placeholder="https://chat.yourdomain.com/invite/8JZAB5E0 or NAS-CORE-8821"
+              className="w-full px-3.5 py-2 text-sm font-mono rounded-lg bg-[var(--rn-input-bg)] border border-[var(--rn-border)] text-[var(--rn-text-primary)] focus:outline-none focus:border-[var(--rn-accent)]"
             />
+            {looksLikeUrl && parsedPreviewCode && (
+              <p className="mt-1.5 text-[11px] text-[var(--rn-text-muted)]">
+                Detected invite code:{' '}
+                <code className="font-mono font-semibold text-[var(--rn-text-primary)]">
+                  {parsedPreviewCode}
+                </code>
+              </p>
+            )}
           </div>
 
           <div className="flex justify-end gap-2">
@@ -1345,6 +1366,7 @@ interface ServerSettingsModalProps {
   token: string;
   permissions: ServerPermissions;
   initialTab?: ServerSettingsTab;
+  publicBaseUrl?: string;
   onClose: () => void;
   onRefresh: () => void;
   onRefreshCustomReactions: () => Promise<void>;
@@ -1359,11 +1381,17 @@ export function ServerSettingsModal({
   token,
   permissions,
   initialTab = 'roles',
+  publicBaseUrl = '',
   onClose,
   onRefresh,
   onRefreshCustomReactions,
   onServerDeleted,
 }: ServerSettingsModalProps) {
+  const inviteBaseUrl = resolveInviteBaseUrl({
+    browserOrigin: typeof window !== 'undefined' ? window.location.origin : '',
+    configuredPublicUrl: publicBaseUrl,
+  });
+  const permanentInviteUrl = buildInviteUrl(server.inviteCode, inviteBaseUrl);
   const canDeleteServer =
     currentUser.id === server.ownerId || currentUser.globalRole === 'admin';
   const [tab, setTab] = useState<ServerSettingsTab>(initialTab);
@@ -2103,10 +2131,16 @@ export function ServerSettingsModal({
     }
   }
 
-  function handleCopyInvite() {
-    void copyTextToClipboard(server.inviteCode);
-    setCopiedInvite(true);
-    setTimeout(() => setCopiedInvite(false), 1800);
+  function handleCopyInvite(copyRawCode = false) {
+    const value = copyRawCode ? server.inviteCode : permanentInviteUrl;
+    void copyTextToClipboard(value);
+    if (copyRawCode) {
+      setCopiedCode('__permanent_code__');
+      setTimeout(() => setCopiedCode((prev) => (prev === '__permanent_code__' ? null : prev)), 1800);
+    } else {
+      setCopiedInvite(true);
+      setTimeout(() => setCopiedInvite(false), 1800);
+    }
   }
 
   async function handleCreateScopedInvite(e: React.FormEvent) {
@@ -2124,7 +2158,8 @@ export function ServerSettingsModal({
         },
       });
       setInvites((prev) => [res.invite, ...prev]);
-      setNotice(`Created invite code ${res.invite.code}.`);
+      const fullLink = buildInviteUrl(res.invite.code, inviteBaseUrl);
+      setNotice(`Created invite link ${fullLink}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to create invite link.');
     } finally {
@@ -2149,10 +2184,12 @@ export function ServerSettingsModal({
     }
   }
 
-  function handleCopyScopedCode(code: string) {
-    void copyTextToClipboard(code);
-    setCopiedCode(code);
-    setTimeout(() => setCopiedCode((prev) => (prev === code ? null : prev)), 1800);
+  function handleCopyScopedCode(code: string, copyRawCode = false) {
+    const key = copyRawCode ? `${code}:code` : code;
+    const value = copyRawCode ? code : buildInviteUrl(code, inviteBaseUrl);
+    void copyTextToClipboard(value);
+    setCopiedCode(key);
+    setTimeout(() => setCopiedCode((prev) => (prev === key ? null : prev)), 1800);
   }
 
   const tabs: Array<{
@@ -3791,28 +3828,49 @@ export function ServerSettingsModal({
             <div className="space-y-6">
               <div>
                 <p className="text-xs font-medium text-[var(--rn-text-secondary)]">
-                  Permanent Server Invite Code
+                  Permanent Server Invite Link
                 </p>
                 <p className="text-xs text-[var(--rn-text-muted)] mt-1">
-                  Share this base invite code or create expirable, limited-use invites below so
-                  members can join and unwrap the AES-256-GCM channel key locally in their browser.
+                  Share this direct link or create expirable, limited-use links below so members can
+                  join and unwrap the AES-256-GCM channel key locally in their browser.
                 </p>
-                <div className="mt-3 flex items-center gap-2">
-                  <code className="flex-1 px-3.5 py-2.5 rounded-lg bg-[var(--rn-input-bg)] border border-[var(--rn-border)] font-mono text-sm text-[var(--rn-text-primary)] tracking-wider">
-                    {server.inviteCode}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={handleCopyInvite}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-[var(--rn-bg-elevated)] text-xs font-medium text-[var(--rn-text-primary)]"
+                <div className="mt-3 flex flex-col sm:flex-row sm:items-center gap-2">
+                  <code
+                    data-testid="permanent-invite-url"
+                    className="flex-1 min-w-0 px-3.5 py-2.5 rounded-lg bg-[var(--rn-input-bg)] border border-[var(--rn-border)] font-mono text-xs sm:text-sm text-[var(--rn-text-primary)] truncate"
+                    title={permanentInviteUrl}
                   >
-                    {copiedInvite ? (
-                      <Check className="w-3.5 h-3.5 text-[#16A34A]" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    <span>{copiedInvite ? 'Copied' : 'Copy'}</span>
-                  </button>
+                    {permanentInviteUrl}
+                  </code>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => handleCopyInvite(false)}
+                      data-testid="copy-permanent-invite-link"
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2.5 rounded-lg bg-[var(--rn-accent)] hover:bg-[var(--rn-accent-hover)] text-xs font-medium text-white"
+                    >
+                      {copiedInvite ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <Link2 className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedInvite ? 'Copied Link' : 'Copy Link'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleCopyInvite(true)}
+                      aria-label="Copy permanent invite code"
+                      className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg bg-[var(--rn-bg-elevated)] hover:bg-[var(--rn-hover)] border border-[var(--rn-border)] text-xs font-mono text-[var(--rn-text-secondary)]"
+                      title="Copy raw invite code only"
+                    >
+                      {copiedCode === '__permanent_code__' ? (
+                        <Check className="w-3.5 h-3.5 text-[#16A34A]" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedCode === '__permanent_code__' ? 'Copied' : server.inviteCode}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
 
@@ -3893,25 +3951,29 @@ export function ServerSettingsModal({
                     {invites.map((inv) => {
                       const expired = Boolean(inv.expiresAt && inv.expiresAt <= Date.now());
                       const maxed = Boolean(inv.maxUses !== null && inv.uses >= inv.maxUses);
+                      const inviteUrl = buildInviteUrl(inv.code, inviteBaseUrl);
                       return (
                         <div
                           key={inv.id}
                           data-testid={`invite-row-${inv.code}`}
-                          className="px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs"
+                          className="px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 sm:gap-3 text-xs"
                         >
-                          <div className="min-w-0">
-                            <div className="flex items-center gap-2">
-                              <code className="font-mono font-semibold text-[var(--rn-text-primary)]">
-                                {inv.code}
+                          <div className="min-w-0 flex-1 w-full sm:w-auto">
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              <code
+                                className="font-mono font-semibold text-[var(--rn-text-primary)] truncate max-w-full"
+                                title={inviteUrl}
+                              >
+                                {inviteUrl}
                               </code>
                               {(expired || maxed) && (
-                                <span className="px-1.5 py-0.5 rounded bg-[#DC2626]/15 text-[#FCA5A5] text-[10px] font-medium">
+                                <span className="px-1.5 py-0.5 rounded bg-[#DC2626]/15 text-[#FCA5A5] text-[10px] font-medium shrink-0">
                                   {expired ? 'Expired' : 'Maxed'}
                                 </span>
                               )}
                             </div>
                             <p className="text-[11px] text-[var(--rn-text-muted)] mt-0.5 font-mono tabular-nums">
-                              Uses: {inv.uses} / {inv.maxUses ?? '∞'} ·{' '}
+                              Code: {inv.code} · Uses: {inv.uses} / {inv.maxUses ?? '∞'} ·{' '}
                               {inv.expiresAt
                                 ? `Expires ${new Date(inv.expiresAt).toLocaleString()}`
                                 : 'No expiration'}{' '}
@@ -3921,16 +3983,29 @@ export function ServerSettingsModal({
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
-                              onClick={() => handleCopyScopedCode(inv.code)}
-                              aria-label={`Copy invite ${inv.code}`}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[var(--rn-bg-elevated)] text-xs text-[var(--rn-text-primary)]"
+                              onClick={() => handleCopyScopedCode(inv.code, false)}
+                              aria-label={`Copy invite link ${inv.code}`}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-[var(--rn-bg-elevated)] hover:bg-[var(--rn-hover)] text-xs text-[var(--rn-text-primary)]"
                             >
                               {copiedCode === inv.code ? (
                                 <Check className="w-3 h-3 text-[#16A34A]" />
                               ) : (
+                                <Link2 className="w-3 h-3" />
+                              )}
+                              <span>{copiedCode === inv.code ? 'Copied' : 'Copy Link'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleCopyScopedCode(inv.code, true)}
+                              aria-label={`Copy invite code ${inv.code}`}
+                              title="Copy raw invite code only"
+                              className="inline-flex items-center gap-1 px-2 py-1.5 rounded-md bg-[var(--rn-bg-surface)] hover:bg-[var(--rn-hover)] border border-[var(--rn-border)] text-xs text-[var(--rn-text-secondary)]"
+                            >
+                              {copiedCode === `${inv.code}:code` ? (
+                                <Check className="w-3 h-3 text-[#16A34A]" />
+                              ) : (
                                 <Copy className="w-3 h-3" />
                               )}
-                              <span>{copiedCode === inv.code ? 'Copied' : 'Copy'}</span>
                             </button>
                             <button
                               type="button"

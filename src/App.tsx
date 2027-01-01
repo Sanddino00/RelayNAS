@@ -12,6 +12,7 @@ import type {
   EncryptedForumPost,
   EncryptedMessage,
   ForumThreadSummary,
+  InvitePreview,
   ReadStateSnapshot,
   ServerMember,
   ServerSummary,
@@ -19,6 +20,7 @@ import type {
   VoiceIceConfig,
   VoiceParticipant,
 } from './shared/types';
+import { extractInviteCodeFromLocation } from './shared/inviteLinks';
 import { isUserMentioned } from './shared/markdown';
 import { getMessagePreviewText, shouldDispatchNotification } from './shared/chatEnhancements';
 import { applyServerOrder, sanitizeServerOrderIds } from './shared/chatFeatures';
@@ -81,6 +83,7 @@ import { AuthScreen, type ReauthNotice } from './components/AuthScreen';
 import { ChatWorkspace } from './components/ChatWorkspace';
 import { AdminDashboard, type AdminSection } from './components/AdminDashboard';
 import { DesktopUpdateBanner } from './components/DesktopUpdateBanner';
+import { InviteAcceptModal } from './components/InviteAcceptModal';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { shouldAllowNativeContextMenu } from './shared/contextMenu';
 
@@ -110,8 +113,19 @@ export default function App() {
   const [user, setUser] = useState<UserProfile | null>(null);
   const [activeSessions, setActiveSessions] = useState<number>(1);
   const [needsAdminSetup, setNeedsAdminSetup] = useState<boolean>(false);
+  const [publicBaseUrl, setPublicBaseUrl] = useState<string>('');
   const [bootLoading, setBootLoading] = useState<boolean>(true);
   const [reauthNotice, setReauthNotice] = useState<ReauthNotice | null>(null);
+
+  // Shareable /invite/:code landing state (works both before and after sign-in)
+  const [pendingInviteCode, setPendingInviteCode] = useState<string | null>(() =>
+    typeof window !== 'undefined'
+      ? extractInviteCodeFromLocation(window.location.pathname, window.location.search)
+      : null
+  );
+  const [pendingInvitePreview, setPendingInvitePreview] = useState<InvitePreview | null>(null);
+  const [pendingInviteLoading, setPendingInviteLoading] = useState<boolean>(false);
+  const [pendingInviteError, setPendingInviteError] = useState<string | null>(null);
 
   const [view, setView] = useState<'chat' | 'admin'>('chat');
   const [adminInitialSection, setAdminInitialSection] = useState<AdminSection>('overview');
@@ -464,10 +478,100 @@ export default function App() {
   }, []);
 
   // Initial auth status check + automatic session restoration across refreshes & app restarts
+  const clearPendingInvite = useCallback(() => {
+    setPendingInviteCode(null);
+    setPendingInvitePreview(null);
+    setPendingInviteError(null);
+    setPendingInviteLoading(false);
+    if (typeof window !== 'undefined') {
+      const hasInviteInUrl = Boolean(
+        extractInviteCodeFromLocation(window.location.pathname, window.location.search)
+      );
+      if (hasInviteInUrl) {
+        window.history.replaceState(null, '', '/');
+      }
+    }
+  }, []);
+
+  // Listen for browser navigation & in-app clicks on same-origin /invite/:code links
+  useEffect(() => {
+    const syncFromLocation = () => {
+      const code = extractInviteCodeFromLocation(window.location.pathname, window.location.search);
+      if (code) {
+        setPendingInviteCode(code);
+      }
+    };
+    const handleDocumentLinkClick = (e: MouseEvent) => {
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!anchor) return;
+      try {
+        const parsed = new URL(anchor.href, window.location.origin);
+        if (parsed.origin !== window.location.origin) return;
+        const code = extractInviteCodeFromLocation(parsed.pathname, parsed.search);
+        if (code) {
+          e.preventDefault();
+          setPendingInviteCode(code);
+          window.history.replaceState(null, '', `/invite/${encodeURIComponent(code)}`);
+        }
+      } catch {
+        // ignore invalid hrefs
+      }
+    };
+    window.addEventListener('popstate', syncFromLocation);
+    document.addEventListener('click', handleDocumentLinkClick);
+    return () => {
+      window.removeEventListener('popstate', syncFromLocation);
+      document.removeEventListener('click', handleDocumentLinkClick);
+    };
+  }, []);
+
+  // Fetch invite preview whenever a /invite/:code URL is active (both signed out & signed in)
+  useEffect(() => {
+    if (!pendingInviteCode) {
+      setPendingInvitePreview(null);
+      setPendingInviteError(null);
+      setPendingInviteLoading(false);
+      return;
+    }
+    let cancelled = false;
+    setPendingInviteLoading(true);
+    setPendingInviteError(null);
+    apiRequest<{ invite: InvitePreview }>(`/api/invites/${encodeURIComponent(pendingInviteCode)}`, {
+      token: token || undefined,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        setPendingInvitePreview(res.invite);
+        setPendingInviteError(null);
+      })
+      .catch((err) => {
+        if (cancelled) return;
+        setPendingInvitePreview(null);
+        setPendingInviteError(
+          err instanceof Error ? err.message : 'This invite link is invalid or has expired.'
+        );
+      })
+      .finally(() => {
+        if (!cancelled) setPendingInviteLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [pendingInviteCode, token]);
+
   const loadAuthStatus = useCallback(async () => {
     try {
-      const status = await apiRequest<{ needsAdminSetup: boolean }>('/api/auth/status');
+      const status = await apiRequest<{ needsAdminSetup: boolean; publicBaseUrl?: string }>(
+        '/api/auth/status'
+      );
       setNeedsAdminSetup(status.needsAdminSetup);
+      if (typeof status.publicBaseUrl === 'string') {
+        setPublicBaseUrl(status.publicBaseUrl);
+      }
     } catch {
       // Keep default auth status on transient error
     }
@@ -478,9 +582,9 @@ export default function App() {
 
     async function bootstrapSession() {
       try {
-        const statusPromise = apiRequest<{ needsAdminSetup: boolean }>('/api/auth/status').catch(
-          () => ({ needsAdminSetup: false })
-        );
+        const statusPromise = apiRequest<{ needsAdminSetup: boolean; publicBaseUrl?: string }>(
+          '/api/auth/status'
+        ).catch(() => ({ needsAdminSetup: false, publicBaseUrl: '' }));
         const stored = loadStoredSessionToken();
 
         if (stored?.token) {
@@ -496,6 +600,9 @@ export default function App() {
             ]);
             if (cancelled) return;
             setNeedsAdminSetup(status.needsAdminSetup);
+            if (typeof status.publicBaseUrl === 'string') {
+              setPublicBaseUrl(status.publicBaseUrl);
+            }
             setToken(stored.token);
             setUser(me.user);
             setActiveSessions(me.activeSessions);
@@ -532,6 +639,9 @@ export default function App() {
         const status = await statusPromise;
         if (!cancelled) {
           setNeedsAdminSetup(status.needsAdminSetup);
+          if (typeof status.publicBaseUrl === 'string') {
+            setPublicBaseUrl(status.publicBaseUrl);
+          }
         }
       } finally {
         if (!cancelled) {
@@ -2291,6 +2401,9 @@ export default function App() {
           needsAdminSetup={needsAdminSetup}
           reauthNotice={reauthNotice}
           onDismissReauthNotice={() => setReauthNotice(null)}
+          pendingInvite={pendingInvitePreview}
+          pendingInviteError={pendingInviteError}
+          onDismissPendingInvite={clearPendingInvite}
           onAuthenticated={(newToken, newUser, rememberMe) => {
             setReauthNotice(null);
             saveStoredSessionToken(newToken, rememberMe);
@@ -2318,6 +2431,7 @@ export default function App() {
           onReturnToChat={() => {
             setView('chat');
             void fetchVoiceIceConfig();
+            void loadAuthStatus();
           }}
           onServersChanged={fetchServers}
         />
@@ -2333,6 +2447,7 @@ export default function App() {
         token={token}
         user={user}
         activeSessions={activeSessions}
+        publicBaseUrl={publicBaseUrl}
         theme={theme}
         onThemeChange={handleThemeChange}
         appearancePrefs={appearancePrefs}
@@ -2430,6 +2545,27 @@ export default function App() {
         }}
         onLogout={handleLogout}
       />
+      {pendingInviteCode && (
+        <InviteAcceptModal
+          token={token}
+          inviteCode={pendingInviteCode}
+          preview={pendingInvitePreview}
+          loading={pendingInviteLoading}
+          loadError={pendingInviteError}
+          onClose={clearPendingInvite}
+          onOpenExistingServer={(serverId) => {
+            setNavMode('servers');
+            handleSelectServer(serverId);
+            clearPendingInvite();
+          }}
+          onJoined={async (joinedServer) => {
+            clearPendingInvite();
+            await fetchServers();
+            setNavMode('servers');
+            handleSelectServer(joinedServer.id);
+          }}
+        />
+      )}
       <DesktopUpdateBanner />
       <OfflineIndicator />
     </>

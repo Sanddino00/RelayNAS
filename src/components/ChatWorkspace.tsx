@@ -200,6 +200,7 @@ import {
   downloadAttachmentFile,
 } from '../client/imageClipboard';
 import { extractClipboardFiles, type UploadProgressInfo } from '../shared/clipboardFiles';
+import { buildInviteUrl, resolveInviteBaseUrl } from '../shared/inviteLinks';
 import { clampStreamVolume, DEFAULT_STREAM_VOLUME } from '../shared/voiceControls';
 
 const QUICK_EMOJIS = ['👍', '❤️', '🔥', '🚀', '🔒', '✅', '👀', '😂'];
@@ -242,6 +243,7 @@ interface ChatWorkspaceProps {
   token: string;
   user: UserProfile;
   activeSessions: number;
+  publicBaseUrl?: string;
   theme: ClientColorScheme;
   onThemeChange: (next: ClientColorScheme) => void;
   appearancePrefs: ClientAppearancePrefs;
@@ -493,6 +495,7 @@ export function ChatWorkspace({
   token,
   user,
   activeSessions,
+  publicBaseUrl = '',
   theme,
   onThemeChange,
   appearancePrefs,
@@ -2182,13 +2185,17 @@ export function ChatWorkspace({
       });
     }
     if (srv.inviteCode) {
+      const inviteBaseUrl = resolveInviteBaseUrl({
+        browserOrigin: typeof window !== 'undefined' ? window.location.origin : '',
+        configuredPublicUrl: publicBaseUrl,
+      });
       items.push({
         id: 'copy-invite',
-        label: 'Copy Invite Code',
+        label: 'Copy Invite Link',
         icon: <Copy className="w-3.5 h-3.5" />,
         onSelect: () => {
-          void copyTextToClipboard(srv.inviteCode);
-          flashNotice(`Copied invite code for ${srv.name}`);
+          void copyTextToClipboard(buildInviteUrl(srv.inviteCode, inviteBaseUrl));
+          flashNotice(`Copied invite link for ${srv.name}`);
         },
       });
     }
@@ -6770,6 +6777,7 @@ export function ChatWorkspace({
           token={token}
           permissions={effectivePermissions}
           initialTab={serverSettingsTab}
+          publicBaseUrl={publicBaseUrl}
           onClose={() => setServerSettingsTab(null)}
           onServerDeleted={(deletedId) => {
             setServerSettingsTab(null);
